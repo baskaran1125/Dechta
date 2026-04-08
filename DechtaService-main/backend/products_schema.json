@@ -1,0 +1,134 @@
+[
+  {
+    "column_name": "id",
+    "data_type": "bigint"
+  },
+  {
+    "column_name": "vendor_id",
+    "data_type": "uuid"
+  },
+  {
+    "column_name": "brand",
+    "data_type": "text"
+  },
+  {
+    "column_name": "name",
+    "data_type": "text"
+  },
+  {
+    "column_name": "description",
+    "data_type": "text"
+  },
+  {
+    "column_name": "detailed_description",
+    "data_type": "text"
+  },
+  {
+    "column_name": "product_quality",
+    "data_type": "text"
+  },
+  {
+    "column_name": "warranty",
+    "data_type": "text"
+  },
+  {
+    "column_name": "measurements",
+    "data_type": "text"
+  },
+  {
+    "column_name": "category",
+    "data_type": "text"
+  },
+  {
+    "column_name": "mrp",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "selling_price",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "total_price",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "stock_quantity",
+    "data_type": "integer"
+  },
+  {
+    "column_name": "unit",
+    "data_type": "text"
+  },
+  {
+    "column_name": "images",
+    "data_type": "jsonb"
+  },
+  {
+    "column_name": "hsn_code",
+    "data_type": "text"
+  },
+  {
+    "column_name": "gst_percent",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "is_bulk",
+    "data_type": "boolean"
+  },
+  {
+    "column_name": "bulk_discount_percent",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "length_cm",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "width_cm",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "height_cm",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "weight_kg",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "predicted_vehicle_type",
+    "data_type": "text"
+  },
+  {
+    "column_name": "is_active",
+    "data_type": "boolean"
+  },
+  {
+    "column_name": "is_boosted",
+    "data_type": "boolean"
+  },
+  {
+    "column_name": "status",
+    "data_type": "text"
+  },
+  {
+    "column_name": "reject_reason",
+    "data_type": "text"
+  },
+  {
+    "column_name": "rating",
+    "data_type": "integer"
+  },
+  {
+    "column_name": "self_delivery",
+    "data_type": "boolean"
+  },
+  {
+    "column_name": "created_at",
+    "data_type": "timestamp with time zone"
+  },
+  {
+    "column_name": "updated_at",
+    "data_type": "timestamp with time zone"
+  }
+]
