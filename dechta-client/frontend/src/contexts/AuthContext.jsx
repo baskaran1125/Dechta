@@ -127,11 +127,18 @@ export function AuthProvider({ children }) {
             // Persist to backend if user is logged in
             const token = localStorage.getItem('dechta_token');
             if (token) {
-                const res = await apiSaveAddress(
-                    (address.tag || 'other').toLowerCase(),
-                    address.text || address.address_text || '',
-                    false
-                );
+                const res = await apiSaveAddress({
+                    tag: (address.tag || 'other').toLowerCase(),
+                    address_text: address.text || address.address_text || '',
+                    is_default: false,
+                    lat: address.lat ?? null,
+                    lng: address.lng ?? null,
+                    area: address.area || '',
+                    city: address.city || '',
+                    state: address.state || '',
+                    pincode: address.pincode || address.zip || '',
+                    landmark: address.landmark || '',
+                });
                 if (res.success && res.data) {
                     setUserData(prev => ({
                         ...prev,
@@ -210,6 +217,11 @@ export function AuthProvider({ children }) {
 
     const addBooking = useCallback((booking) => {
         setUserData(prev => ({ ...prev, bookings: [booking, ...prev.bookings] }));
+    }, []);
+
+    const setBookings = useCallback((bookings) => {
+        const safeBookings = Array.isArray(bookings) ? bookings : [];
+        setUserData(prev => ({ ...prev, bookings: safeBookings }));
     }, []);
 
     const updateBookingStatus = useCallback((bookingId, status) => {
@@ -299,7 +311,7 @@ export function AuthProvider({ children }) {
             isLoggedIn, userData, login, logout, updateProfile,
             addAddress, selectAddress, toggleWishlist,
             createWishlistFolder, addToWishlistFolder, removeFromWishlistFolder, deleteWishlistFolder,
-            addBooking, updateBookingStatus, addProductRating,
+            addBooking, setBookings, updateBookingStatus, addProductRating,
             topUpWallet, payWithWallet, formatINR
         }}>
             {children}

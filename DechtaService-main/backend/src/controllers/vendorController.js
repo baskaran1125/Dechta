@@ -5,10 +5,235 @@ const { sendOtp, verifyOtp } = require('../services/otpService');
 const db = require('../config/database');
 const { v4: uuidv4 } = require('uuid');
 
+let vendorSchemaReadyPromise = null;
+
 // ── Cashfree Helper ────────────────────────────────────────────
 function getCashfreeBaseUrl() {
   const env = String(process.env.CASHFREE_ENVIRONMENT || 'SANDBOX').toUpperCase();
   return env === 'PRODUCTION' ? 'https://api.cashfree.com' : 'https://sandbox.cashfree.com';
+}
+
+function normalizeOrderStatus(status) {
+  const key = String(status || '').trim().toLowerCase();
+  if (!key) return 'pending';
+  if (['pending', 'placed'].includes(key)) return 'pending';
+  if (['confirmed', 'processing', 'packed'].includes(key)) return 'confirmed';
+  if (['assigned', 'accepted'].includes(key)) return 'assigned';
+  if (['picked_up', 'arrived_pickup', 'out for delivery', 'arrived_dropoff', 'shipped', 'dispatched'].includes(key)) return 'in_transit';
+  if (['delivered', 'completed'].includes(key)) return 'delivered';
+  if (['cancelled', 'canceled', 'missed', 'returned'].includes(key)) return 'cancelled';
+  return key;
+}
+
+function mapVendorStatusInput(status) {
+  const raw = String(status || '').trim();
+  const key = raw.toLowerCase();
+  const map = {
+    pending: 'Pending',
+    placed: 'Pending',
+    confirmed: 'Confirmed',
+    processing: 'Confirmed',
+    packed: 'Packed',
+    shipped: 'Out for Delivery',
+    dispatched: 'Out for Delivery',
+    in_transit: 'Out for Delivery',
+    'out for delivery': 'Out for Delivery',
+    delivered: 'Delivered',
+    completed: 'Delivered',
+    cancelled: 'Cancelled',
+    canceled: 'Cancelled',
+    returned: 'Cancelled',
+    missed: 'Cancelled',
+    assigned: 'Assigned',
+    accepted: 'Assigned',
+  };
+  return map[key] || raw;
+}
+
+async function ensureVendorCompatibilitySchema() {
+  if (!vendorSchemaReadyPromise) {
+    vendorSchemaReadyPromise = (async () => {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS vendors (
+          id BIGSERIAL PRIMARY KEY,
+          phone VARCHAR(20) UNIQUE NOT NULL,
+          shop_name VARCHAR(255) NOT NULL,
+          owner_name VARCHAR(100) NOT NULL,
+          shop_address TEXT,
+          shop_latitude NUMERIC(10,8),
+          shop_longitude NUMERIC(11,8),
+          location_label TEXT,
+          location_updated_at TIMESTAMPTZ,
+          gst_number VARCHAR(20),
+          email VARCHAR(255),
+          is_active BOOLEAN DEFAULT TRUE,
+          status VARCHAR(50) DEFAULT 'active',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS vendor_wallets (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          balance NUMERIC(15,2) DEFAULT 0,
+          last_updated TIMESTAMPTZ DEFAULT NOW(),
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_wallets_vendor ON vendor_wallets(vendor_id);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS vendor_payment_orders (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          cashfree_order_id VARCHAR(120) NOT NULL UNIQUE,
+          amount NUMERIC(12,2) NOT NULL,
+          status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          completed_at TIMESTAMPTZ
+        );
+      `);
+
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_payment_orders_vendor ON vendor_payment_orders(vendor_id);`);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_payment_orders_cf ON vendor_payment_orders(cashfree_order_id);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS vendor_withdrawals (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          amount NUMERIC(12,2) NOT NULL,
+          method VARCHAR(20) NOT NULL,
+          upi_id VARCHAR(100),
+          account_number VARCHAR(50),
+          ifsc_code VARCHAR(20),
+          account_name VARCHAR(100),
+          status VARCHAR(20) NOT NULL DEFAULT 'PENDING',
+          reference_id VARCHAR(100) UNIQUE,
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_withdrawals_vendor ON vendor_withdrawals(vendor_id);`);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_withdrawals_status ON vendor_withdrawals(status);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS vendor_queries (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          subject VARCHAR(255) NOT NULL,
+          message TEXT NOT NULL,
+          status VARCHAR(20) DEFAULT 'open',
+          response TEXT,
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_vendor_queries_vendor ON vendor_queries(vendor_id);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS invoices (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          order_id BIGINT,
+          invoice_number VARCHAR(50) UNIQUE NOT NULL,
+          items JSONB DEFAULT '[]'::jsonb,
+          subtotal NUMERIC(12,2) DEFAULT 0,
+          tax_amount NUMERIC(12,2) DEFAULT 0,
+          total_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+          tax_rate NUMERIC(5,2) DEFAULT 18,
+          customer_name VARCHAR(100),
+          customer_phone VARCHAR(20),
+          customer_gst VARCHAR(20),
+          customer_address TEXT,
+          status VARCHAR(20) DEFAULT 'Generated',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_invoices_vendor ON invoices(vendor_id);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS settlements (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          amount NUMERIC(12,2) NOT NULL,
+          status VARCHAR(20) DEFAULT 'pending',
+          transaction_id VARCHAR(120) UNIQUE,
+          settled_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_settlements_vendor ON settlements(vendor_id);`);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_settlements_transaction ON settlements(transaction_id);`);
+
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS tickets (
+          id BIGSERIAL PRIMARY KEY,
+          vendor_id BIGINT NOT NULL,
+          subject VARCHAR(255) NOT NULL,
+          message TEXT NOT NULL,
+          status VARCHAR(20) DEFAULT 'Open',
+          created_at TIMESTAMPTZ DEFAULT NOW(),
+          updated_at TIMESTAMPTZ DEFAULT NOW()
+        );
+      `);
+      await db.query(`CREATE INDEX IF NOT EXISTS idx_tickets_vendor ON tickets(vendor_id);`);
+
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS name VARCHAR(255);`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS detailed_description TEXT;`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS selling_price NUMERIC(12,2);`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS stock_quantity INTEGER DEFAULT 0;`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS unit VARCHAR(20) DEFAULT 'pcs';`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS weight_kg NUMERIC(10,2);`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS images JSONB DEFAULT '[]'::jsonb;`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS brand VARCHAR(100);`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS warranty TEXT;`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS total_price NUMERIC(12,2);`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'pending';`);
+      await db.query(`ALTER TABLE products ADD COLUMN IF NOT EXISTS is_boosted BOOLEAN DEFAULT FALSE;`);
+
+      await db.query(`ALTER TABLE vendor_profiles ALTER COLUMN user_id DROP NOT NULL;`).catch(() => {});
+
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_id BIGINT;`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_name VARCHAR(100);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS driver_number VARCHAR(20);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS product_name VARCHAR(255);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_name VARCHAR(100);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS customer_phone VARCHAR(20);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_address TEXT;`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_address TEXT;`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_latitude NUMERIC(10,8);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS pickup_longitude NUMERIC(11,8);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_latitude NUMERIC(10,8);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_longitude NUMERIC(11,8);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS vendor_shop_name VARCHAR(255);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_fee NUMERIC(12,2);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_amount NUMERIC(12,2);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS items JSONB DEFAULT '[]'::jsonb;`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS vehicle_type VARCHAR(50);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS model_id_requested VARCHAR(100);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS weight_capacity_requested NUMERIC(10,2);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS body_type_requested VARCHAR(100);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS dimensions_requested VARCHAR(100);`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS order_date TIMESTAMPTZ DEFAULT NOW();`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS delivery_otp VARCHAR(6);`);
+
+      await db.query(`ALTER TABLE vendors ADD COLUMN IF NOT EXISTS shop_latitude NUMERIC(10,8);`);
+      await db.query(`ALTER TABLE vendors ADD COLUMN IF NOT EXISTS shop_longitude NUMERIC(11,8);`);
+      await db.query(`ALTER TABLE vendors ADD COLUMN IF NOT EXISTS location_label TEXT;`);
+      await db.query(`ALTER TABLE vendors ADD COLUMN IF NOT EXISTS location_updated_at TIMESTAMPTZ;`);
+    })().catch((error) => {
+      vendorSchemaReadyPromise = null;
+      throw error;
+    });
+  }
+
+  return vendorSchemaReadyPromise;
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -49,22 +274,22 @@ async function vendorVerifyOtp(request, reply) {
   }
 
   try {
-    const otpResult = await verifyOtp(mobile, otp);
-    if (!otpResult.success) {
-      return reply.code(400).send({ success: false, message: otpResult.message });
-    }
-
     const vendor = await db.query(
       'SELECT * FROM vendors WHERE phone = $1 LIMIT 1',
       [mobile]
     );
 
     if (!vendor.rows[0]) {
-      return reply.code(404).send({
+      return reply.send({
         success: false,
         message: 'No vendor account found. Please register first.',
         isNewVendor: true,
       });
+    }
+
+    const otpResult = await verifyOtp(mobile, otp);
+    if (!otpResult.success) {
+      return reply.code(400).send({ success: false, message: otpResult.message });
     }
 
     const v = vendor.rows[0];
@@ -113,16 +338,24 @@ async function vendorRegister(request, reply) {
       return reply.code(409).send({ success: false, message: 'Vendor already registered. Please login.' });
     }
 
-    const vendorId = `VND${Date.now().toString(36).toUpperCase()}`;
     const result = await db.query(
       `INSERT INTO vendors
          (id, phone, shop_name, owner_name, is_active, created_at)
-       VALUES ($1, $2, $3, $4, true, NOW())
+       VALUES (DEFAULT, $1, $2, $3, true, NOW())
        RETURNING *`,
-      [uuidv4(), mobile, shopName, ownerName]
+      [mobile, shopName, ownerName]
     );
 
     const v = result.rows[0];
+
+    // Keep unified-schema FK path compatible: products.vendor_id -> vendor_profiles.id
+    await db.query(
+      `INSERT INTO vendor_profiles (id, user_id, business_name, owner_name, created_at, updated_at)
+       VALUES ($1, NULL, $2, $3, NOW(), NOW())
+       ON CONFLICT (id) DO NOTHING`,
+      [v.id, shopName, ownerName]
+    ).catch(() => {});
+
     const token = await reply.jwtSign(
       { vendorId: v.id, mobile: v.phone, role: 'vendor' },
       { expiresIn: '30d' }
@@ -160,13 +393,20 @@ async function getVendorProfile(request, reply) {
 // PUT /api/vendors/me
 // ──────────────────────────────────────────────────────────────
 async function updateVendorProfile(request, reply) {
-  const { shopName, ownerName, address, gstNumber, email } = request.body;
+  const { shopName, ownerName, address, gstNumber, email, latitude, longitude, locationLabel } = request.body;
   const updates = {};
   if (shopName  !== undefined) updates.shop_name  = shopName;
   if (ownerName !== undefined) updates.owner_name = ownerName;
-  if (address   !== undefined) updates.address    = address;
+  if (address   !== undefined) updates.shop_address = address;
   if (gstNumber !== undefined) updates.gst_number = gstNumber;
   if (email     !== undefined) updates.email      = email;
+  if (latitude  !== undefined) updates.shop_latitude = latitude;
+  if (longitude !== undefined) updates.shop_longitude = longitude;
+  if (locationLabel !== undefined) updates.location_label = locationLabel;
+
+  if (latitude !== undefined || longitude !== undefined || locationLabel !== undefined) {
+    updates.location_updated_at = new Date();
+  }
 
   if (!Object.keys(updates).length) {
     return reply.code(400).send({ success: false, message: 'Nothing to update' });
@@ -295,23 +535,51 @@ async function getVendorWalletStats(request, reply) {
   const since = periodMap[period] || periodMap['1month'];
 
   try {
-    const revenueRes = await db.query(
-      `SELECT COALESCE(SUM(total_amount), 0) as total FROM orders 
-       WHERE vendor_id = $1 AND created_at >= ${since} AND status = 'Completed'`,
-      [vendorId]
-    );
+    let revenueRes;
+    try {
+      revenueRes = await db.query(
+        `SELECT COALESCE(SUM(total_amount), 0) as total FROM orders
+         WHERE vendor_id = $1
+           AND created_at >= ${since}
+           AND LOWER(COALESCE(status::text, '')) IN ('completed', 'delivered')`,
+        [vendorId]
+      );
+    } catch (amountErr) {
+      if (!String(amountErr?.message || '').toLowerCase().includes('total_amount')) {
+        throw amountErr;
+      }
+
+      // Legacy/unified fallback where total_amount may not exist.
+      revenueRes = await db.query(
+        `SELECT COALESCE(SUM(final_amount), 0) as total FROM orders
+         WHERE vendor_id = $1
+           AND created_at >= ${since}
+           AND LOWER(COALESCE(status::text, '')) IN ('completed', 'delivered')`,
+        [vendorId]
+      );
+    }
 
     const totalRevenue = parseFloat(revenueRes.rows[0]?.total || 0);
     const commissionRate = 0.05; // Platform fee
     const due = totalRevenue * commissionRate;
     const profit = totalRevenue - due;
 
-    const settledRes = await db.query(
-      `SELECT COALESCE(SUM(amount), 0) as settled FROM settlements 
-       WHERE vendor_id = $1 AND created_at >= ${since} AND status = 'completed'`,
-      [vendorId]
-    );
-    const settled = parseFloat(settledRes.rows[0]?.settled || 0);
+    let settled = 0;
+    try {
+      const settledRes = await db.query(
+        `SELECT COALESCE(SUM(amount), 0) as settled FROM settlements
+         WHERE vendor_id = $1
+           AND created_at >= ${since}
+           AND LOWER(COALESCE(status::text, '')) = 'completed'`,
+        [vendorId]
+      );
+      settled = parseFloat(settledRes.rows[0]?.settled || 0);
+    } catch (settledErr) {
+      const errMsg = String(settledErr?.message || '').toLowerCase();
+      if (!errMsg.includes('relation "settlements" does not exist')) {
+        throw settledErr;
+      }
+    }
 
     return reply.send({
       success: true,
@@ -336,7 +604,11 @@ async function getVendorOrders(request, reply) {
       `SELECT * FROM orders WHERE vendor_id = $1 ORDER BY created_at DESC`,
       [request.vendor.id]
     );
-    return reply.send({ success: true, data: result.rows });
+    const mapped = (result.rows || []).map((order) => ({
+      ...order,
+      normalized_status: normalizeOrderStatus(order.status),
+    }));
+    return reply.send({ success: true, data: mapped });
   } catch (err) {
     if (err.message.includes('uuid')) {
       request.log.warn('UUID mismatch in getVendorOrders, falling back to empty array');
@@ -357,16 +629,24 @@ async function updateVendorOrderStatus(request, reply) {
     return reply.code(400).send({ success: false, message: 'status required' });
   }
 
+  const resolvedStatus = mapVendorStatusInput(status);
+
   try {
     const result = await db.query(
       `UPDATE orders SET status = $1, updated_at = NOW() 
        WHERE id = $2 AND vendor_id = $3 RETURNING *`,
-      [status, orderId, request.vendor.id]
+      [resolvedStatus, orderId, request.vendor.id]
     );
     if (!result.rows[0]) {
       return reply.code(404).send({ success: false, message: 'Order not found' });
     }
-    return reply.send({ success: true, data: result.rows[0] });
+    return reply.send({
+      success: true,
+      data: {
+        ...result.rows[0],
+        normalized_status: normalizeOrderStatus(result.rows[0].status),
+      }
+    });
   } catch (err) {
     request.log.error(err);
     return reply.code(500).send({ success: false, message: err.message });
@@ -655,6 +935,10 @@ function formatVendor(v) {
     mobile:     v.phone,
     email:      v.email,
     address:    v.shop_address,
+    latitude:   v.shop_latitude,
+    longitude:  v.shop_longitude,
+    locationLabel: v.location_label,
+    locationUpdatedAt: v.location_updated_at,
     gstNumber:  v.gst_number,
     isActive:   v.is_active,
     status:     v.status,
@@ -663,6 +947,7 @@ function formatVendor(v) {
 }
 
 module.exports = {
+  ensureVendorCompatibilitySchema,
   vendorSendOtp, vendorVerifyOtp, vendorRegister,
   getVendorProfile, updateVendorProfile,
   getVendorDashboard,

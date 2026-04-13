@@ -1,5 +1,5 @@
 // app/verify.tsx
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet,
   SafeAreaView, KeyboardAvoidingView, Platform, ActivityIndicator,
@@ -13,6 +13,7 @@ const RESEND_COOLDOWN = 30; // seconds
 export default function VerifyScreen() {
   const router  = useRouter();
   const { mobile, devOtp: routeDevOtp } = useLocalSearchParams<{ mobile: string; devOtp?: string }>();
+  const hasRecoveredMissingOtp = useRef(false);
 
   const colorScheme = useColorScheme();
   const isDark = colorScheme === 'dark';
@@ -38,6 +39,44 @@ export default function VerifyScreen() {
     return () => clearInterval(t);
   }, [cooldown]);
 
+  const resendAndRetry = async () => {
+    if (hasRecoveredMissingOtp.current) return false;
+    hasRecoveredMissingOtp.current = true;
+
+    try {
+      const result = await AuthAPI.sendOtp(mobile as string);
+      if (!result.success) {
+        return false;
+      }
+
+      const freshOtp = result.otp_for_testing || '';
+      if (freshOtp) {
+        setDevOtp(freshOtp);
+        setOtp(freshOtp);
+      }
+
+      const retryOtp = freshOtp || otp;
+      if (!retryOtp) {
+        return false;
+      }
+
+      const retryResult = await AuthAPI.verifyOtp(mobile as string, retryOtp);
+      if (retryResult.success) {
+        const needsRegistration = retryResult.isNewDriver || !retryResult.driver?.isRegistered;
+        if (needsRegistration) {
+          router.replace({ pathname: '/register', params: { mobile: mobile as string } });
+        } else {
+          router.replace('/(tabs)');
+        }
+        return true;
+      }
+
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
   const handleVerify = async () => {
     if (otp.length < 4) return;
     setLoading(true);
@@ -55,6 +94,12 @@ export default function VerifyScreen() {
         }
       } else {
         const msg = result.message || 'Incorrect OTP. Please try again.';
+
+        if (__DEV__ && /OTP not found|request a new one/i.test(msg)) {
+          const recovered = await resendAndRetry();
+          if (recovered) return;
+        }
+
         if (Platform.OS === 'web') { window.alert('Invalid OTP\n\n' + msg); }
         else { Alert.alert('Invalid OTP', msg); }
         setOtp('');

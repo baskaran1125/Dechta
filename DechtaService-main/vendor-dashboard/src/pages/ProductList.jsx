@@ -8,7 +8,15 @@ const ProductList = ({ products, setView, toggleActive, onBoost, onEdit }) => {
   const [boostProduct, setBoostProduct] = useState(null);
   const [showPending,  setShowPending]  = useState(true);
   const [showRejected, setShowRejected] = useState(false);
-  const getStatus = p => (p.status||'pending').toLowerCase();
+  const getStatus = (p) => {
+    const raw = String(
+      p.approval_status ?? p.approvalStatus ?? p.status ?? p.verification_status ?? 'pending'
+    ).trim().toLowerCase();
+
+    if (['approved', 'verified', 'active', 'accepted'].includes(raw)) return 'approved';
+    if (['rejected', 'declined', 'denied', 'inactive', 'suspended'].includes(raw)) return 'rejected';
+    return 'pending';
+  };
   const approved  = products.filter(p => getStatus(p)==='approved');
   const pending   = products.filter(p => getStatus(p)==='pending');
   const rejected  = products.filter(p => getStatus(p)==='rejected');
@@ -40,7 +48,7 @@ const ProductList = ({ products, setView, toggleActive, onBoost, onEdit }) => {
                 <div className={`text-[10px] font-bold ${p.stock<5?'text-red-500':'text-green-500'}`}>{p.stock} in stock</div>
               </div>
               {getStatus(p)==='rejected' && (
-                <button onClick={() => alert(`Rejection: ${p.rejectionReason||'Not provided'}`)}
+                <button onClick={() => alert(`Rejection: ${p.rejectionReason || p.rejection_reason || 'Not provided'}`)}
                   className="w-10 h-10 rounded-full bg-red-100 text-red-600 flex items-center justify-center hover:bg-red-200">
                   <Icons.AlertTriangle />
                 </button>

@@ -33,7 +33,11 @@ export default defineConfig({
   server: {
     port: 5174,
     proxy: {
-      "/api": "http://127.0.0.1:5000"
+      "/api": "http://127.0.0.1:5002",
+      "/ws": {
+        target: "ws://127.0.0.1:5002",
+        ws: true,
+      }
     },
     fs: {
       strict: true,

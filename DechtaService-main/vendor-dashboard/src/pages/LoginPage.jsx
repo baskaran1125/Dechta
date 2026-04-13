@@ -13,6 +13,9 @@ const LoginPage = ({ onLoginSuccess, isDark, toggleTheme, notify }) => {
   const [shopName, setShopName] = useState('');
   const [ownerName, setOwnerName] = useState('');
 
+  const getApiErrorMessage = (err, fallback) =>
+    err?.response?.data?.message || err?.response?.data?.error || fallback;
+
   const handleSendOTP = async () => {
     if (mobile.replace(/\D/g, '').length < 10)
       return notify('Enter valid 10-digit mobile number', 'error');
@@ -23,7 +26,7 @@ const LoginPage = ({ onLoginSuccess, isDark, toggleTheme, notify }) => {
       setOtpSent(true);
       notify(`OTP Sent! (Dev: ${res.data.dev_otp})`, 'info');
     } catch (err) {
-      notify(err.response?.data?.error || 'Failed to send OTP', 'error');
+      notify(getApiErrorMessage(err, 'Failed to send OTP'), 'error');
     } finally {
       setLoading(false);
     }
@@ -43,12 +46,26 @@ const LoginPage = ({ onLoginSuccess, isDark, toggleTheme, notify }) => {
         res = await registerAPI({ phone, otp, shopName, ownerName });
       } else {
         res = await loginAPI(phone, otp);
+        if (res?.data?.isNewVendor) {
+          setIsSignUp(true);
+          notify(res?.data?.message || 'No vendor account found. Switched to registration mode.', 'info');
+          setLoading(false);
+          return;
+        }
       }
       localStorage.setItem('dechta_token', res.data.token);
       onLoginSuccess(res.data.vendor);
       notify(isSignUp ? 'Account Created!' : 'Login Successful!', 'success');
     } catch (err) {
-      notify(err.response?.data?.error || 'Authentication failed', 'error');
+      const status = err?.response?.status;
+      const apiData = err?.response?.data || {};
+
+      if (!isSignUp && status === 404 && apiData.isNewVendor) {
+        setIsSignUp(true);
+        notify('No vendor account found. Switched to registration mode.', 'info');
+      } else {
+        notify(getApiErrorMessage(err, 'Authentication failed'), 'error');
+      }
     } finally {
       setLoading(false);
     }

@@ -275,14 +275,21 @@ export interface Banner {
 export interface PendingVendor {
     id: number;
     name: string;
+    shopName?: string | null;
     email: string;
     role: string;
     phone: string | null;
     ownerName: string | null;
     whatsappNumber: string | null;
     businessAddress: string | null;
+    shopAddress?: string | null;
     warehouseAddress: string | null;
     googleMapsLocation: string | null;
+    locationLabel?: string | null;
+    locationUpdatedAt?: string | null;
+    shopLatitude?: number | string | null;
+    shopLongitude?: number | string | null;
+    gstNumber?: string | null;
     yearsOfBusinessExperience: string | null;
     businessType: string | null;
     verificationStatus: string;
@@ -332,6 +339,32 @@ export interface ManpowerDocs {
     aadharUrl: string | null;
     panUrl: string | null;
     skillCertificateUrl: string | null;
+}
+
+export interface PendingDriver {
+    id: number;
+    fullName: string;
+    phone: string;
+    email: string | null;
+    licenseNumber: string | null;
+    vehicleType: string | null;
+    vehicleNumber: string | null;
+    location: string | null;
+    isApproved: boolean;
+    isRejected: boolean;
+    verificationStatus: string;
+    rejectionReason: string | null;
+    createdAt: string | null;
+}
+
+export interface DriverOnboardingDocs {
+    id?: number;
+    driverId?: number;
+    photoUrl?: string | null;
+    aadharUrl?: string | null;
+    addressProofUrl?: string | null;
+    rcBookUrl?: string | null;
+    licenseUrl?: string | null;
 }
 
 export interface AnalyticsData {

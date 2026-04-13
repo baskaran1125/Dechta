@@ -3,6 +3,69 @@ import { Card } from '../components/ui/Card';
 import { Icons } from '../components/ui/Icons';
 import InvoiceComponent from '../components/modals/InvoiceComponent';
 
+const toNumber = (value) => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const parseImages = (images) => {
+  if (Array.isArray(images)) return images;
+  if (typeof images === 'string') {
+    try {
+      const parsed = JSON.parse(images);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+};
+
+const resolveOrderImage = (order, products = []) => {
+  const direct =
+    order?.productImage ||
+    order?.product_image ||
+    order?.imageUrl ||
+    order?.image_url ||
+    order?.thumbnail;
+  if (direct) return direct;
+
+  const orderImages = parseImages(order?.images);
+  if (orderImages[0]) return orderImages[0];
+
+  const productById = products.find((p) =>
+    String(p?.id ?? '') === String(order?.productId ?? order?.product_id ?? '')
+  );
+  const productByName = products.find((p) => {
+    const left = String(p?.name || p?.product_name || '').trim().toLowerCase();
+    const right = String(order?.productName || order?.product_name || '').trim().toLowerCase();
+    return left && right && left === right;
+  });
+  const product = productById || productByName;
+  if (!product) return null;
+
+  const productImages = parseImages(product.images);
+  return productImages[0] || product.image_url || product.imageUrl || null;
+};
+
+const normalizeOrderStatus = (order) => {
+  const raw = String(order?.normalized_status || order?.normalizedStatus || order?.status || '').trim().toLowerCase();
+  if (!raw) return 'pending';
+  if (['pending', 'placed'].includes(raw)) return 'pending';
+  if (['confirmed', 'processing', 'packed'].includes(raw)) return 'confirmed';
+  if (['assigned', 'accepted'].includes(raw)) return 'assigned';
+  if (['picked_up', 'arrived_pickup', 'out for delivery', 'arrived_dropoff', 'shipped', 'dispatched', 'in_transit', 'live'].includes(raw)) return 'in_transit';
+  if (['delivered', 'completed', 'done'].includes(raw)) return 'delivered';
+  if (['cancelled', 'canceled', 'missed', 'returned'].includes(raw)) return 'cancelled';
+  return raw;
+};
+
+const toFilterStage = (normalizedStatus) => {
+  if (normalizedStatus === 'delivered') return 'Completed';
+  if (['in_transit', 'assigned', 'confirmed'].includes(normalizedStatus)) return 'Live';
+  return 'Pending';
+};
+
 const OrderJourneyAnimation = ({ stage }) => {
   const pos   = stage==='Live' ? '50%' : stage==='Completed' ? '90%' : '10%';
   const label = stage==='Live' ? 'On the way!' : stage==='Completed' ? 'Delivered!' : 'Waiting...';
@@ -34,10 +97,26 @@ const OrderJourneyAnimation = ({ stage }) => {
 const OrdersPage = ({ orders=[], onUpdateStatus, notify, products, vendor }) => {
   const [filter, setFilter]   = useState('Pending');
   const [viewInvoice, setInvoice] = useState(null);
-  const filtered  = orders.filter(o => o.status===filter);
-  const recent    = [...orders].sort((a,b)=>String(b.id).localeCompare(String(a.id))).slice(0,5);
+  const withStatus = orders.map((o) => {
+    const normalized = normalizeOrderStatus(o);
+    return {
+      ...o,
+      productName: o.productName || o.product_name || 'Product',
+      quantity: toNumber(o.quantity ?? o.qty ?? 0),
+      totalAmount: toNumber(o.totalAmount ?? o.total_amount ?? o.final_total ?? o.amount),
+      date: o.date || o.orderDate || o.order_date || o.created_at || '-',
+      deliveryAddress: o.deliveryAddress || o.delivery_address || '',
+      customerName: o.customerName || o.customer_name || o.clientName || o.client_name || '',
+      customerPhone: o.customerPhone || o.customer_phone || o.clientPhone || o.client_phone || '',
+      productImage: resolveOrderImage(o, products),
+      normalizedStatus: normalized,
+      uiStatus: toFilterStage(normalized),
+    };
+  });
+  const filtered  = withStatus.filter(o => o.uiStatus === filter);
+  const recent    = [...withStatus].sort((a,b)=>String(b.id).localeCompare(String(a.id))).slice(0,5);
   const getNext   = s => s==='Pending' ? 'Accept → Live' : s==='Live' ? 'Delivered → Complete' : 'Completed';
-  const nextStatus= s => s==='Pending' ? 'Live' : 'Completed';
+  const nextStatus= s => s==='Pending' ? 'in_transit' : 'delivered';
 
   return (
     <div className="p-6 space-y-6 fade-in">
@@ -63,7 +142,11 @@ const OrdersPage = ({ orders=[], onUpdateStatus, notify, products, vendor }) => 
             <Card key={o.id} className="group hover:border-[#0ceded]/50 soft-hover">
               <div className="flex flex-col md:flex-row gap-6 justify-between">
                 <div className="flex items-start gap-4">
-                  <div className="w-12 h-12 rounded-xl bg-gray-100 dark:bg-slate-800 flex items-center justify-center text-gray-500"><Icons.Package /></div>
+                  <div className="w-12 h-12 rounded-xl bg-gray-100 dark:bg-slate-800 flex items-center justify-center overflow-hidden text-gray-500">
+                    {o.productImage
+                      ? <img src={o.productImage} alt={o.productName} className="w-full h-full object-cover" />
+                      : <Icons.Package />}
+                  </div>
                   <div>
                     <div className="flex items-center gap-2">
                       <h3 className="font-bold text-gray-900 dark:text-white">{o.productName}</h3>
@@ -85,13 +168,13 @@ const OrdersPage = ({ orders=[], onUpdateStatus, notify, products, vendor }) => 
                 <div className="flex flex-col items-end gap-2">
                   <div className="text-xl font-bold text-[#0ceded]">₹ {Number(o.totalAmount).toLocaleString()}</div>
                   <div className="flex items-center gap-2">
-                    {(o.status==='Live'||o.status==='Completed') && (
+                    {(o.uiStatus==='Live'||o.uiStatus==='Completed') && (
                       <button onClick={() => setInvoice(o)} className="bg-gray-100 dark:bg-slate-800 text-gray-700 dark:text-gray-300 px-3 py-1.5 rounded-lg text-[10px] font-bold flex items-center gap-1"><Icons.Receipt /> Invoice</button>
                     )}
-                    {o.status!=='Completed' && (
-                      <button onClick={() => { onUpdateStatus(o.id, nextStatus(o.status)); notify(`Order moved to ${nextStatus(o.status)}`,'success'); }}
+                    {o.uiStatus!=='Completed' && (
+                      <button onClick={() => { onUpdateStatus(o.id, nextStatus(o.uiStatus)); notify(`Order moved to ${nextStatus(o.uiStatus)}`,'success'); }}
                         className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-1.5 rounded-lg text-[10px] font-bold shadow-lg shadow-blue-500/20">
-                        {getNext(o.status)}
+                        {getNext(o.uiStatus)}
                       </button>
                     )}
                   </div>
@@ -111,16 +194,19 @@ const OrdersPage = ({ orders=[], onUpdateStatus, notify, products, vendor }) => 
             <tbody className="divide-y divide-gray-100 dark:divide-slate-800">
               {recent.length===0
                 ? <tr><td colSpan="4" className="p-6 text-center text-gray-500">No recent activity.</td></tr>
-                : recent.map(o => (
+                : recent.map(o => {
+                  const normalized = normalizeOrderStatus(o);
+                  const uiStatus = toFilterStage(normalized);
+                  return (
                   <tr key={o.id} className="hover:bg-gray-50 dark:hover:bg-slate-900/50">
                     <td className="px-6 py-3 font-mono text-[10px] text-gray-400">#{String(o.id).slice(-8)}</td>
                     <td className="px-6 py-3 font-semibold dark:text-gray-200">{o.productName}</td>
                     <td className="px-6 py-3 text-right font-bold text-[#0ceded]">₹{Number(o.totalAmount).toLocaleString()}</td>
                     <td className="px-6 py-3 text-center">
-                      <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${o.status==='Completed'?'bg-green-100 text-green-700':o.status==='Live'?'bg-blue-100 text-blue-700':'bg-yellow-100 text-yellow-700'}`}>{o.status}</span>
+                      <span className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${uiStatus==='Completed'?'bg-green-100 text-green-700':uiStatus==='Live'?'bg-blue-100 text-blue-700':'bg-yellow-100 text-yellow-700'}`}>{uiStatus}</span>
                     </td>
                   </tr>
-                ))}
+                )})}
             </tbody>
           </table>
         </Card>

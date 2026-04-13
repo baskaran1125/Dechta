@@ -63,7 +63,8 @@ export const orders = pgTable("orders", {
     buyerId: integer("user_id").notNull(),
     productId: integer("product_id").notNull(),
     quantity: integer("quantity").notNull(),
-    status: text("status", { enum: ["pending", "completed", "cancelled"] }).default("pending").notNull(),
+    status: text("status", { enum: ["pending", "ordered", "dispatched", "delivered", "completed", "cancelled"] }).default("pending").notNull(),
+    assignedDriverId: integer("assigned_driver_id"),
 });
 export const drivers = pgTable("drivers", {
     id: serial("id").primaryKey(),
@@ -158,7 +159,7 @@ export const jobs = pgTable("jobs", {
     title: text("title").notNull(),
     description: text("description").notNull(),
     jobType: text("job_type").notNull(),
-    status: text("status", { enum: ["pending", "in-progress", "completed", "cancelled"] }).default("pending").notNull(),
+    status: text("status", { enum: ["pending", "booked", "ongoing", "in-progress", "completed", "cancelled"] }).default("pending").notNull(),
     assignedDriverId: integer("assigned_driver_id"),
     assignedWorkerId: uuid("assigned_worker_id"),
     deadline: timestamp("deadline"),
@@ -277,6 +278,56 @@ export const notificationReads = pgTable("notification_reads", {
     userId: integer("user_id").references(() => users.id).notNull(),
     readAt: timestamp("read_at").defaultNow(),
 });
+// Chat conversations
+export const conversations = pgTable("conversations", {
+    id: serial("id").primaryKey(),
+    // Polymorphic participants
+    participant1Type: text("participant1_type").notNull(), // 'user', 'client', 'worker', 'driver'
+    participant1Id: text("participant1_id").notNull(), // Store all as text to handle UUIDs
+    participant2Type: text("participant2_type").notNull(),
+    participant2Id: text("participant2_id").notNull(),
+    // Context
+    title: text("title"), // Optional: "Order #123 Support"
+    conversationType: text("conversation_type", {
+        enum: ["support", "order", "job", "direct"]
+    }).default("direct").notNull(),
+    // Links to existing entities
+    supportTicketId: integer("support_ticket_id").references(() => supportTickets.id),
+    relatedEntityType: text("related_entity_type"), // 'order', 'job', null
+    relatedEntityId: integer("related_entity_id"),
+    // Metadata
+    lastMessageAt: timestamp("last_message_at"),
+    status: text("status", {
+        enum: ["active", "archived", "closed"]
+    }).default("active").notNull(),
+    createdAt: timestamp("created_at").defaultNow(),
+});
+// Chat messages
+export const messages = pgTable("messages", {
+    id: serial("id").primaryKey(),
+    conversationId: integer("conversation_id").references(() => conversations.id).notNull(),
+    // Polymorphic sender
+    senderType: text("sender_type").notNull(), // 'user', 'client', 'worker', 'driver'
+    senderId: text("sender_id").notNull(),
+    // Message content
+    content: text("content").notNull(),
+    messageType: text("message_type", {
+        enum: ["text", "image", "file", "system"]
+    }).default("text").notNull(),
+    fileUrl: text("file_url"),
+    fileName: text("file_name"),
+    // Read receipt
+    readAt: timestamp("read_at"),
+    createdAt: timestamp("created_at").defaultNow(),
+});
+// Typing indicators
+export const typingIndicators = pgTable("typing_indicators", {
+    id: serial("id").primaryKey(),
+    conversationId: integer("conversation_id").references(() => conversations.id).notNull(),
+    userType: text("user_type").notNull(),
+    userId: text("user_id").notNull(),
+    lastTypingAt: timestamp("last_typing_at").defaultNow(),
+});
 export const insertUserSchema = createInsertSchema(users).omit({ id: true, createdAt: true });
 export const insertCatalogItemSchema = createInsertSchema(catalogItems).omit({
     id: true,
@@ -298,3 +349,6 @@ export const insertVehiclePricingSchema = createInsertSchema(vehiclePricing).omi
 export const insertManpowerPricingSchema = createInsertSchema(manpowerPricing).omit({ id: true, createdAt: true, updatedAt: true });
 export const insertNotificationSchema = createInsertSchema(notifications).omit({ id: true, createdAt: true, sentAt: true });
 export const insertNotificationReadSchema = createInsertSchema(notificationReads).omit({ id: true, readAt: true });
+export const insertConversationSchema = createInsertSchema(conversations).omit({ id: true, createdAt: true });
+export const insertMessageSchema = createInsertSchema(messages).omit({ id: true, createdAt: true });
+export const insertTypingIndicatorSchema = createInsertSchema(typingIndicators).omit({ id: true, lastTypingAt: true });

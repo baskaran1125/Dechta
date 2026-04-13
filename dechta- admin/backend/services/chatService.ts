@@ -17,7 +17,7 @@ export class ChatService {
       return {
         id: entityId,
         type: entityType,
-        name: client?.fullName || "Client",
+        name: (client as any)?.fullName || client?.name || "Client",
         avatar: null,
       };
     } else if (entityType === "worker") {
@@ -33,7 +33,7 @@ export class ChatService {
       return {
         id: entityId,
         type: entityType,
-        name: driver?.fullName || "Driver",
+        name: (driver as any)?.fullName || driver?.name || "Driver",
         avatar: null,
       };
     }

@@ -2,7 +2,8 @@
 // ─────────────────────────────────────────────────────────────
 // Dechta Client — API helper
 // All backend calls go through here.
-// Base URL is controlled by VITE_API_URL in .env
+// In development, use the Vite proxy so requests stay same-origin.
+// In production, VITE_API_URL points to the backend host.
 // ─────────────────────────────────────────────────────────────
 
 const BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5001';
@@ -64,11 +65,22 @@ export const completeGoogleProfile = (phone, name) =>
   });
 
 // ── Location ─────────────────────────────────────────────────
-export const searchLocations = (query) =>
-  request(`/api/location/search?q=${encodeURIComponent(query)}`);
+export const searchLocations = (query, opts = {}) => {
+  const params = new URLSearchParams({ q: query });
+
+  if (typeof opts.lat === 'number' && typeof opts.lng === 'number') {
+    params.set('lat', String(opts.lat));
+    params.set('lng', String(opts.lng));
+  }
+
+  return request(`/api/location/search?${params.toString()}`);
+};
 
 export const reverseGeocode = (lat, lng) =>
   request(`/api/location/reverse-geocode?lat=${lat}&lng=${lng}`);
+
+export const fetchPlaceDetails = (placeId) =>
+  request(`/api/location/place-details?place_id=${encodeURIComponent(placeId)}`);
 
 export const getMapsKey = () =>
   request('/api/location/maps-key');
@@ -88,6 +100,35 @@ export const fetchCategories = () => request('/api/products/categories');
 
 export const fetchSearchResults = (query) =>
   request(`/api/products/search?q=${encodeURIComponent(query)}`);
+
+// ── Vendor Auth ──────────────────────────────────────────
+export const vendorSendOtp = (phone) =>
+  request('/api/vendors/auth/send-otp', {
+    method: 'POST',
+    body: JSON.stringify({ phone }),
+  });
+
+export const vendorVerifyOtp = (phone, otp) =>
+  request('/api/vendors/auth/verify-otp', {
+    method: 'POST',
+    body: JSON.stringify({ phone, otp }),
+  });
+
+export const vendorRegister = (phone, otp, businessName, ownerName, email, category, businessAddress) =>
+  request('/api/vendors/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ phone, otp, businessName, ownerName, email, category, businessAddress }),
+  });
+
+export const vendorGetProfile = () => request('/api/vendors/me');
+
+export const vendorUpdateProfile = (updates) =>
+  request('/api/vendors/me', {
+    method: 'PUT',
+    body: JSON.stringify(updates),
+  });
+
+export const vendorGetDashboard = () => request('/api/vendors/dashboard');
 
 // ── Vendors ──────────────────────────────────────────────────
 export const fetchActiveVendors = () => request('/api/vendors/active');
@@ -125,11 +166,16 @@ export const fetchDeliveryCharge = (vehicleType, originLat, originLng, destLat, 
 // ── Addresses ─────────────────────────────────────────────────
 export const fetchAddresses = () => request('/api/addresses');
 
-export const saveAddress = (tag, address_text, is_default = false) =>
-  request('/api/addresses', {
+export const saveAddress = (tagOrPayload, address_text, is_default = false) => {
+  const body = typeof tagOrPayload === 'object' && tagOrPayload !== null
+    ? tagOrPayload
+    : { tag: tagOrPayload, address_text, is_default };
+
+  return request('/api/addresses', {
     method: 'POST',
-    body: JSON.stringify({ tag, address_text, is_default }),
+    body: JSON.stringify(body),
   });
+};
 
 export const updateAddress = (id, updates) =>
   request(`/api/addresses/${id}`, {

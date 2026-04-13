@@ -3,8 +3,9 @@ import { useTheme } from './contexts/ThemeContext';
 import { useCart } from './contexts/CartContext';
 import { useAuth } from './contexts/AuthContext';
 import { useToast } from './contexts/ToastContext';
+import { useLocation } from './contexts/LocationContext';
 import { hardware, services, serviceData } from './data/products';
-import { fetchProducts, fetchActiveVendors, fetchVendorProducts, placeOrder, fetchGroupedProducts } from './api/apiClient';
+import { fetchProducts, fetchActiveVendors, fetchVendorProducts, placeOrder, fetchGroupedProducts, fetchMyOrders } from './api/apiClient';
 import LoadingScreen from './components/LoadingScreen';
 import Navbar from './components/Navbar';
 import CategoryBar from './components/CategoryBar';
@@ -36,7 +37,8 @@ import FolderSelectModal from './components/FolderSelectModal';
 import MobileBottomNav from './components/MobileBottomNav';
 import NotifyModal from './components/NotifyModal';
 import WishlistAnimation from './components/WishlistAnimation';
-import LocationModal from './components/LocationModal';
+import LeafletLocationModal from './components/LeafletLocationModal';
+import { geocodeAddress, reverseGeocodeCoordinates } from './utils/distanceCalculator';
 
 // Views for mobile-first navigation
 import WishlistView from './components/views/WishlistView';
@@ -46,6 +48,7 @@ import PrivacyPolicyView from './components/views/PrivacyPolicyView';
 
 export default function App() {
   const navigate = useNavigate();
+  const { deliveryAddress, setLocationModalOpen } = useLocation();
   const [loading, setLoading] = useState(true);
   const [currentPage, setCurrentPage] = useState('home');
   const [activeCategory, setActiveCategory] = useState('all');
@@ -124,12 +127,40 @@ export default function App() {
   }, []);
   const { showToast } = useToast();
   const { addToCart: cartAddToCart, clearCart, cart } = useCart();
-  const { authLoading, isLoggedIn, userData, toggleWishlist, addBooking } = useAuth();
+  const { authLoading, isLoggedIn, userData, toggleWishlist, addBooking, setBookings } = useAuth();
+
+  useEffect(() => {
+    if (!isLoggedIn) return;
+
+    fetchMyOrders()
+      .then((res) => {
+        if (res.success && Array.isArray(res.data)) {
+          setBookings(res.data);
+        }
+      })
+      .catch((e) => {
+        console.warn('[APP] fetchMyOrders failed:', e.message);
+      });
+  }, [isLoggedIn, setBookings]);
 
   useEffect(() => {
     const timer = setTimeout(() => setLoading(false), 4500);
     return () => clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    const hasExactLocation = Number.isFinite(deliveryAddress?.lat) && Number.isFinite(deliveryAddress?.lng);
+    const alreadyPrompted = sessionStorage.getItem('dechta_location_prompted') === '1';
+
+    if (hasExactLocation || alreadyPrompted) return;
+
+    const promptTimer = setTimeout(() => {
+      setLocationModalOpen(true);
+      sessionStorage.setItem('dechta_location_prompted', '1');
+    }, 1200);
+
+    return () => clearTimeout(promptTimer);
+  }, [deliveryAddress?.lat, deliveryAddress?.lng, setLocationModalOpen]);
 
   // Unused effect removed
 
@@ -272,9 +303,45 @@ export default function App() {
   const handlePlaceOrder = useCallback(async (items, total, extraData) => {
     let bId = Math.floor(1000 + Math.random() * 9000);
     let estimatedEta = null;
+    let orderSaved = false;
 
     // ── Save order to backend DB so vendor can see it ─────────
     try {
+      const hasValidCoords = (lat, lng) => {
+        const nLat = Number(lat);
+        const nLng = Number(lng);
+        return Number.isFinite(nLat) && Number.isFinite(nLng) && (Math.abs(nLat) > 0.001 || Math.abs(nLng) > 0.001);
+      };
+
+      const resolvedAddressDetails = {
+        tag: extraData?.addressTag || 'other',
+        area: extraData?.addressArea || '',
+        city: extraData?.addressCity || '',
+        state: extraData?.addressState || '',
+        pincode: extraData?.addressPincode || '',
+        landmark: extraData?.addressLandmark || '',
+        lat: extraData?.addressLat ?? null,
+        lng: extraData?.addressLng ?? null,
+      };
+
+      if (!hasValidCoords(resolvedAddressDetails.lat, resolvedAddressDetails.lng) && extraData?.address) {
+        try {
+          const geocoded = await geocodeAddress(extraData.address);
+          resolvedAddressDetails.lat = Number(geocoded.lat);
+          resolvedAddressDetails.lng = Number(geocoded.lng);
+
+          if (!resolvedAddressDetails.area || !resolvedAddressDetails.city || !resolvedAddressDetails.state) {
+            const reverse = await reverseGeocodeCoordinates(geocoded.lat, geocoded.lng);
+            resolvedAddressDetails.area = resolvedAddressDetails.area || reverse.area || reverse.street || '';
+            resolvedAddressDetails.city = resolvedAddressDetails.city || reverse.city || '';
+            resolvedAddressDetails.state = resolvedAddressDetails.state || reverse.state || '';
+            resolvedAddressDetails.pincode = resolvedAddressDetails.pincode || reverse.zip || '';
+          }
+        } catch (geoErr) {
+          console.warn('[ORDER] Address geocode fallback failed:', geoErr.message);
+        }
+      }
+
       const orderPayload = {
         items: items.map(i => ({
           id:           i.id,
@@ -282,22 +349,30 @@ export default function App() {
           price:        i.price || i.selling_price,
           qty:          i.qty || 1,
           vendor_id:    i.vendor_id || null,
+          shop_name:    i.shop_name || null,
           vendor_lat:   i.vendor_lat || null,
           vendor_lng:   i.vendor_lng || null,
-          dest_lat:     extraData?.addressLat || null,
-          dest_lng:     extraData?.addressLng || null,
+          dest_lat:     resolvedAddressDetails.lat,
+          dest_lng:     resolvedAddressDetails.lng,
           images:       i.images,
         })),
         total_amount:     total,
         customer_name:    userData.name  || '',
         customer_phone:   userData.phone || '',
         delivery_address: extraData?.address || '',
+        delivery_address_details: {
+          ...resolvedAddressDetails,
+        },
         schedule:         extraData?.schedule || null,
         instructions:     extraData?.instructions || null,
+        vehicle:          extraData?.vehicle || null,
+        delivery_fee:     extraData?.delivery_fee || 0,
+        gst:              extraData?.gst || null,
         tip:              extraData?.tip || 0,
       };
       const res = await placeOrder(orderPayload);
       if (res.success) {
+        orderSaved = true;
         if (res.data?.bookingId) bId = res.data.bookingId;
         if (res.data?.estimated_eta) estimatedEta = res.data.estimated_eta;
         console.log('[ORDER] Saved to DB, bookingId:', bId, 'ETA:', estimatedEta);
@@ -310,7 +385,7 @@ export default function App() {
     setBookingId(bId);
 
     // ── Update local state for immediate UI feedback ──────────
-    addBooking({
+    const localBooking = {
       id: bId,
       date: extraData?.schedule?.date || new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }),
       time: extraData?.schedule?.time || new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }),
@@ -322,14 +397,29 @@ export default function App() {
       isScheduled: !!extraData?.schedule,
       gst: extraData?.gst || null,
       estimated_eta: estimatedEta
-    });
+    };
+
+    if (orderSaved) {
+      try {
+        const ordersRes = await fetchMyOrders();
+        if (ordersRes.success && Array.isArray(ordersRes.data)) {
+          setBookings(ordersRes.data);
+        } else {
+          addBooking(localBooking);
+        }
+      } catch (_error) {
+        addBooking(localBooking);
+      }
+    } else {
+      addBooking(localBooking);
+    }
 
     clearCart();
     setOrderData(null);
     setPaymentOpen(false);
     setCheckoutOpen(false);
     setSuccessOpen(true);
-  }, [addBooking, clearCart, userData]);
+  }, [addBooking, clearCart, setBookings, userData]);
 
   const setCategory = useCallback((cat) => {
     setActiveCategory(cat);
@@ -544,7 +634,7 @@ export default function App() {
       <SupportModal open={supportOpen} onClose={() => setSupportOpen(false)} />
       <WishlistModal open={wishlistOpen} onClose={() => setWishlistOpen(false)} liveProducts={liveProducts} openProduct={openProduct} />
       <BookingsModal open={bookingsOpen} onClose={() => setBookingsOpen(false)} />
-      <LocationModal />
+      <LeafletLocationModal />
       <FolderSelectModal open={folderSelectOpen} onClose={() => setFolderSelectOpen(false)} product={selectedProductForFolder} />
       {currentPage !== 'privacy' && currentPage !== 'hire' && (
         <>

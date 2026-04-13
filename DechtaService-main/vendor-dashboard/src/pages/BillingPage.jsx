@@ -4,11 +4,23 @@ import { Icons } from '../components/ui/Icons';
 import InvoiceComponent from '../components/modals/InvoiceComponent';
 import { OfflineBillModal } from '../components/modals/OfflineBillModal';
 
+const normalizeOrderStatus = (order) => {
+  const raw = String(order?.normalized_status || order?.normalizedStatus || order?.status || '').trim().toLowerCase();
+  if (!raw) return 'pending';
+  if (['pending', 'placed'].includes(raw)) return 'pending';
+  if (['confirmed', 'processing', 'packed'].includes(raw)) return 'confirmed';
+  if (['assigned', 'accepted'].includes(raw)) return 'assigned';
+  if (['picked_up', 'arrived_pickup', 'out for delivery', 'arrived_dropoff', 'shipped', 'dispatched', 'in_transit', 'live'].includes(raw)) return 'in_transit';
+  if (['delivered', 'completed', 'done'].includes(raw)) return 'delivered';
+  if (['cancelled', 'canceled', 'missed', 'returned'].includes(raw)) return 'cancelled';
+  return raw;
+};
+
 const BillingPage = ({ orders = [], invoices = [], products, vendor, onGenerateOfflineBill }) => {
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   const [showOffline, setShowOffline]         = useState(false);
   const billable = [
-    ...orders.filter(o => o.status !== 'Pending'), 
+    ...orders.filter(o => normalizeOrderStatus(o) !== 'pending'), 
     ...invoices
   ].sort((a, b) => new Date(b.created_at || b.date) - new Date(a.created_at || a.date));
 

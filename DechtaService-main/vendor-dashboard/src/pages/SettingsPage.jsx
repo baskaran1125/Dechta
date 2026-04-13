@@ -4,9 +4,10 @@ import { ProfileImageUploader } from './settings/ProfileImageUploader';
 import { ProfileTab }  from './settings/ProfileTab';
 import { CompanyTab }  from './settings/CompanyTab';
 import { BankTab }     from './settings/BankTab';
+import { AddressTab }  from './settings/AddressTab';
 import { loadKYC, saveKYC, submitForVerification, STATUS } from './settings/KYCService';
 
-const TABS = ['Profile Details', 'Company Details', 'Bank Details'];
+const TABS = ['Profile Details', 'Company Details', 'Bank Details', 'Address Details'];
 
 // ── Status badge ──────────────────────────────────────────────
 const StatusBadge = ({ status }) => {
@@ -164,6 +165,13 @@ const SettingsPage = ({ vendor, updateVendor, notify }) => {
             docs={kyc.documents}
             onChange={v => persist({ ...kyc, bankDetails: v })}
             onDocsChange={v => persist({ ...kyc, documents: v })}
+            disabled={disabled}
+          />
+        )}
+        {tab === 3 && (
+          <AddressTab
+            data={kyc.profileDetails}
+            onChange={v => persist({ ...kyc, profileDetails: v })}
             disabled={disabled}
           />
         )}

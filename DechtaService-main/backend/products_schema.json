@@ -4,40 +4,36 @@
     "data_type": "bigint"
   },
   {
-    "column_name": "vendor_id",
+    "column_name": "uuid",
     "data_type": "uuid"
   },
   {
-    "column_name": "brand",
-    "data_type": "text"
+    "column_name": "vendor_id",
+    "data_type": "bigint"
   },
   {
-    "column_name": "name",
-    "data_type": "text"
+    "column_name": "catalog_item_id",
+    "data_type": "bigint"
+  },
+  {
+    "column_name": "product_name",
+    "data_type": "character varying"
+  },
+  {
+    "column_name": "category",
+    "data_type": "character varying"
   },
   {
     "column_name": "description",
     "data_type": "text"
   },
   {
-    "column_name": "detailed_description",
+    "column_name": "image_url",
     "data_type": "text"
   },
   {
-    "column_name": "product_quality",
-    "data_type": "text"
-  },
-  {
-    "column_name": "warranty",
-    "data_type": "text"
-  },
-  {
-    "column_name": "measurements",
-    "data_type": "text"
-  },
-  {
-    "column_name": "category",
-    "data_type": "text"
+    "column_name": "stock",
+    "data_type": "integer"
   },
   {
     "column_name": "mrp",
@@ -48,27 +44,15 @@
     "data_type": "numeric"
   },
   {
-    "column_name": "total_price",
+    "column_name": "cost_price",
     "data_type": "numeric"
   },
   {
-    "column_name": "stock_quantity",
-    "data_type": "integer"
-  },
-  {
-    "column_name": "unit",
-    "data_type": "text"
-  },
-  {
-    "column_name": "images",
-    "data_type": "jsonb"
-  },
-  {
-    "column_name": "hsn_code",
-    "data_type": "text"
-  },
-  {
     "column_name": "gst_percent",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "discount_percent",
     "data_type": "numeric"
   },
   {
@@ -76,27 +60,15 @@
     "data_type": "boolean"
   },
   {
-    "column_name": "bulk_discount_percent",
+    "column_name": "bulk_discount",
     "data_type": "numeric"
   },
   {
-    "column_name": "length_cm",
-    "data_type": "numeric"
+    "column_name": "approval_status",
+    "data_type": "character varying"
   },
   {
-    "column_name": "width_cm",
-    "data_type": "numeric"
-  },
-  {
-    "column_name": "height_cm",
-    "data_type": "numeric"
-  },
-  {
-    "column_name": "weight_kg",
-    "data_type": "numeric"
-  },
-  {
-    "column_name": "predicted_vehicle_type",
+    "column_name": "rejection_reason",
     "data_type": "text"
   },
   {
@@ -104,24 +76,16 @@
     "data_type": "boolean"
   },
   {
-    "column_name": "is_boosted",
+    "column_name": "status_active",
     "data_type": "boolean"
   },
   {
-    "column_name": "status",
-    "data_type": "text"
+    "column_name": "search_tags",
+    "data_type": "jsonb"
   },
   {
-    "column_name": "reject_reason",
-    "data_type": "text"
-  },
-  {
-    "column_name": "rating",
-    "data_type": "integer"
-  },
-  {
-    "column_name": "self_delivery",
-    "data_type": "boolean"
+    "column_name": "fts_vector",
+    "data_type": "tsvector"
   },
   {
     "column_name": "created_at",
@@ -130,5 +94,49 @@
   {
     "column_name": "updated_at",
     "data_type": "timestamp with time zone"
+  },
+  {
+    "column_name": "name",
+    "data_type": "character varying"
+  },
+  {
+    "column_name": "detailed_description",
+    "data_type": "text"
+  },
+  {
+    "column_name": "stock_quantity",
+    "data_type": "integer"
+  },
+  {
+    "column_name": "unit",
+    "data_type": "character varying"
+  },
+  {
+    "column_name": "weight_kg",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "images",
+    "data_type": "jsonb"
+  },
+  {
+    "column_name": "brand",
+    "data_type": "character varying"
+  },
+  {
+    "column_name": "warranty",
+    "data_type": "text"
+  },
+  {
+    "column_name": "total_price",
+    "data_type": "numeric"
+  },
+  {
+    "column_name": "status",
+    "data_type": "character varying"
+  },
+  {
+    "column_name": "is_boosted",
+    "data_type": "boolean"
   }
 ]

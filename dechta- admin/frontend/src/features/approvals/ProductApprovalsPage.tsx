@@ -37,6 +37,68 @@ export default function ProductApprovalsPage({
     const [rejectDialogOpen, setRejectDialogOpen] = useState(false);
     const [selectedProductId, setSelectedProductId] = useState<number | null>(null);
     const [rejectionReason, setRejectionReason] = useState("");
+    const [imageLoadError, setImageLoadError] = useState<Record<number, boolean>>({});
+
+    const resolveBackendBase = () => {
+        const envBase = String(import.meta.env.VITE_API_URL || "").trim().replace(/\/+$/, "");
+        if (envBase) return envBase;
+        if (import.meta.env.DEV) {
+            return `${window.location.protocol}//${window.location.hostname}:5002`;
+        }
+        return `${window.location.protocol}//${window.location.host}`;
+    };
+
+    const normalizeImageSrc = (raw: unknown): string | null => {
+        if (raw === null || raw === undefined) return null;
+
+        const parseAny = (value: unknown): string | null => {
+            if (!value) return null;
+
+            if (Array.isArray(value)) {
+                for (const item of value) {
+                    const nested = parseAny(item);
+                    if (nested) return nested;
+                }
+                return null;
+            }
+
+            if (typeof value !== "string") return null;
+            let s = value.trim();
+            if (!s) return null;
+
+            if (s.startsWith("[") || s.startsWith("{") || s.startsWith("\"")) {
+                try {
+                    const parsed = JSON.parse(s);
+                    const nested = parseAny(parsed);
+                    if (nested) return nested;
+                } catch {
+                    // Not JSON, continue with string handling below.
+                }
+            }
+
+            if (s.startsWith("data:image") || /^https?:\/\//i.test(s)) return s;
+
+            if (s.startsWith("//")) {
+                return `${window.location.protocol}${s}`;
+            }
+
+            if (s.startsWith("/")) {
+                return `${resolveBackendBase()}${s}`;
+            }
+
+            // Handle plain relative upload paths like "uploads/abc.jpg".
+            if (/^uploads\//i.test(s)) {
+                return `${resolveBackendBase()}/${s}`;
+            }
+
+            // Legacy payloads can still contain backend on 5000 while ops backend runs on 5002.
+            s = s.replace(/(https?:\/\/[^/:]+):5000\//i, `$1:5002/`);
+
+            return s;
+        };
+
+        return parseAny(raw);
+    };
 
     const approveMutation = useMutation({
         mutationFn: async (id: number) => {
@@ -164,83 +226,89 @@ export default function ProductApprovalsPage({
                 </div>
             ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-                    {filteredProducts.map((product) => (
-                        <Card
-                            key={product.id}
-                            className="overflow-hidden hover:shadow-lg transition-shadow duration-200"
-                        >
-                            <div className="aspect-[16/9] bg-gray-100 relative overflow-hidden">
-                                {product.imageUrl ? (
-                                    <img
-                                        src={product.imageUrl}
-                                        alt={product.name}
-                                        className="w-full h-full object-cover"
-                                    />
-                                ) : (
-                                    <div className="absolute inset-0 flex items-center justify-center">
-                                        <Tag className="w-10 h-10 text-gray-300" />
+                    {filteredProducts.map((product) => {
+                        const imageSrc = normalizeImageSrc((product as any).imageUrl ?? (product as any).image_url ?? (product as any).images);
+                        const hideImage = imageLoadError[product.id] || !imageSrc;
+
+                        return (
+                            <Card
+                                key={product.id}
+                                className="overflow-hidden hover:shadow-lg transition-shadow duration-200"
+                            >
+                                <div className="aspect-[16/9] bg-gray-100 relative overflow-hidden">
+                                    {!hideImage ? (
+                                        <img
+                                            src={imageSrc || undefined}
+                                            alt={product.name}
+                                            className="w-full h-full object-cover"
+                                            onError={() => setImageLoadError((prev) => ({ ...prev, [product.id]: true }))}
+                                        />
+                                    ) : (
+                                        <div className="absolute inset-0 flex items-center justify-center">
+                                            <Tag className="w-10 h-10 text-gray-300" />
+                                        </div>
+                                    )}
+                                    <div className="absolute top-3 left-3">
+                                        {statusBadge(product.approvalStatus)}
                                     </div>
-                                )}
-                                <div className="absolute top-3 left-3">
-                                    {statusBadge(product.approvalStatus)}
-                                </div>
-                                <div className="absolute top-3 right-3 px-2 py-1 rounded-full bg-white/90 backdrop-blur-sm text-xs font-bold text-gray-700 shadow-sm">
-                                    {product.category}
-                                </div>
-                            </div>
-
-                            <CardContent className="p-4 space-y-3">
-                                <div>
-                                    <h3 className="font-bold text-base text-gray-900">{product.name}</h3>
-                                    <p className="text-sm text-gray-500 line-clamp-2 mt-1">{product.description}</p>
-                                </div>
-
-                                <div className="flex items-center justify-between">
-                                    <span className="text-lg font-bold text-gray-900">
-                                        ${Number(product.price).toFixed(2)}
-                                    </span>
-                                    <span className="text-xs text-gray-400">
-                                        Vendor #{product.vendorId}
-                                    </span>
-                                </div>
-
-                                {product.approvalStatus === "rejected" && product.rejectionReason && (
-                                    <div className="bg-red-50 border border-red-200 rounded-lg p-3">
-                                        <p className="text-xs font-medium text-red-700">Rejection Reason:</p>
-                                        <p className="text-xs text-red-600 mt-1">{product.rejectionReason}</p>
+                                    <div className="absolute top-3 right-3 px-2 py-1 rounded-full bg-white/90 backdrop-blur-sm text-xs font-bold text-gray-700 shadow-sm">
+                                        {product.category}
                                     </div>
-                                )}
+                                </div>
 
-                                {product.approvalStatus === "pending" && (
-                                    <div className="flex gap-2 pt-2">
-                                        <Button
-                                            onClick={() => approveMutation.mutate(product.id)}
-                                            disabled={approveMutation.isPending}
-                                            className="flex-1 bg-green-600 hover:bg-green-700 text-white"
-                                            size="sm"
-                                        >
-                                            {approveMutation.isPending ? (
-                                                <Loader2 className="w-4 h-4 animate-spin" />
-                                            ) : (
-                                                <>
-                                                    <CheckCircle2 className="w-4 h-4 mr-1" /> Approve
-                                                </>
-                                            )}
-                                        </Button>
-                                        <Button
-                                            onClick={() => handleRejectClick(product.id)}
-                                            disabled={rejectMutation.isPending}
-                                            variant="destructive"
-                                            className="flex-1"
-                                            size="sm"
-                                        >
-                                            <XCircle className="w-4 h-4 mr-1" /> Reject
-                                        </Button>
+                                <CardContent className="p-4 space-y-3">
+                                    <div>
+                                        <h3 className="font-bold text-base text-gray-900">{product.name}</h3>
+                                        <p className="text-sm text-gray-500 line-clamp-2 mt-1">{product.description}</p>
                                     </div>
-                                )}
-                            </CardContent>
-                        </Card>
-                    ))}
+
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-lg font-bold text-gray-900">
+                                            ${Number(product.price).toFixed(2)}
+                                        </span>
+                                        <span className="text-xs text-gray-400">
+                                            Vendor #{product.vendorId}
+                                        </span>
+                                    </div>
+
+                                    {product.approvalStatus === "rejected" && product.rejectionReason && (
+                                        <div className="bg-red-50 border border-red-200 rounded-lg p-3">
+                                            <p className="text-xs font-medium text-red-700">Rejection Reason:</p>
+                                            <p className="text-xs text-red-600 mt-1">{product.rejectionReason}</p>
+                                        </div>
+                                    )}
+
+                                    {product.approvalStatus === "pending" && (
+                                        <div className="flex gap-2 pt-2">
+                                            <Button
+                                                onClick={() => approveMutation.mutate(product.id)}
+                                                disabled={approveMutation.isPending}
+                                                className="flex-1 bg-green-600 hover:bg-green-700 text-white"
+                                                size="sm"
+                                            >
+                                                {approveMutation.isPending ? (
+                                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                                ) : (
+                                                    <>
+                                                        <CheckCircle2 className="w-4 h-4 mr-1" /> Approve
+                                                    </>
+                                                )}
+                                            </Button>
+                                            <Button
+                                                onClick={() => handleRejectClick(product.id)}
+                                                disabled={rejectMutation.isPending}
+                                                variant="destructive"
+                                                className="flex-1"
+                                                size="sm"
+                                            >
+                                                <XCircle className="w-4 h-4 mr-1" /> Reject
+                                            </Button>
+                                        </div>
+                                    )}
+                                </CardContent>
+                            </Card>
+                        );
+                    })}
                 </div>
             )}
 

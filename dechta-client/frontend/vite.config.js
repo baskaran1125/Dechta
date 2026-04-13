@@ -8,13 +8,7 @@ export default defineConfig({
     tailwindcss(),
   ],
   server: {
-    // Dev proxy: /api/* requests forwarded to client backend on port 5001
-    // This eliminates CORS issues in development entirely
-    proxy: {
-      '/api': {
-        target: 'http://localhost:5001',
-        changeOrigin: true,
-      }
-    }
+    // The app calls the backend directly via VITE_API_URL in development.
+    // Keep the server config minimal to avoid proxy misrouting.
   }
 })

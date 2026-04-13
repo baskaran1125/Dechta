@@ -1,6 +1,51 @@
 // src/controllers/earningsController.js
 const db = require('../config/database');
 
+async function tableExists(tableName) {
+  const result = await db.query('SELECT to_regclass($1) AS table_name', [`public.${tableName}`]);
+  return !!result.rows[0]?.table_name;
+}
+
+function isSchemaDriftError(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  return msg.includes('relation') && msg.includes('does not exist')
+    || msg.includes('column') && msg.includes('does not exist');
+}
+
+function emptyEarningsSummary() {
+  return {
+    commissionRatePct: 10,
+    today: {
+      gross: 0,
+      commission: 0,
+      net: 0,
+      orders: 0,
+      active_minutes: 0,
+    },
+    weekly: {
+      gross: 0,
+      commission: 0,
+      net: 0,
+      earnings: 0,
+      orders: 0,
+      accepted: 0,
+      completed: 0,
+      login_minutes: 0,
+      login_hours: 0,
+      completion_score: 0,
+    },
+    total: {
+      gross: 0,
+      commission: 0,
+      net: 0,
+      earnings: 0,
+      orders: 0,
+    },
+    is_pilot_this_week: false,
+    rating: 5,
+  };
+}
+
 // ──────────────────────────────────────────────────────────────
 // GET /api/earnings
 // Returns trips with gross, commission, and net breakdown
@@ -115,6 +160,25 @@ async function getEarnings(request, reply) {
     });
   } catch (error) {
     request.log.error(error);
+    if (isSchemaDriftError(error)) {
+      return reply.send({
+        success: true,
+        data: {
+          timeframe,
+          rangeStart: rangeStart.toISOString(),
+          rangeEnd: rangeEnd.toISOString(),
+          totalGross: 0,
+          totalCommission: 0,
+          totalNet: 0,
+          totalAmount: 0,
+          tripCount: 0,
+          avgGrossPerTrip: 0,
+          avgNetPerTrip: 0,
+          commissionRatePct: 10,
+          trips: [],
+        },
+      });
+    }
     return reply.code(500).send({ success: false, message: 'Failed to fetch earnings' });
   }
 }
@@ -127,46 +191,45 @@ async function getEarningsSummary(request, reply) {
   const driverId = request.driver.id;
 
   try {
-    // Fetch driver stats and wallet in single query (optimize with correct GROUP BY)
-    const result = await db.query(
-      `SELECT
-          COALESCE(w.today_earnings, 0)         AS today_net,
-          (COALESCE(ds.weekly_gross_earnings, 0) - COALESCE(ds.weekly_commission_paid, 0)) AS weekly_net,
-          COALESCE(ds.weekly_gross_earnings, 0) AS weekly_gross,
-          COALESCE(ds.weekly_commission_paid, 0) AS weekly_commission,
-          COALESCE(ds.weekly_orders_completed, 0) AS weekly_orders_completed,
-          COALESCE(ds.weekly_active_minutes, 0) AS weekly_login_minutes,
-          COALESCE(ds.weekly_completion_score, 0) AS weekly_completion_score,
-          COALESCE(ds.rating, 5.0)              AS rating,
-          (COALESCE(ds.total_gross_earnings, 0) - COALESCE(ds.total_commission_paid, 0)) AS total_net,
-          COALESCE(ds.total_gross_earnings, 0)  AS total_gross,
-          COALESCE(ds.total_commission_paid, 0) AS total_commission,
-          COALESCE(ds.total_orders_completed, 0) AS total_orders_completed,
-          COALESCE(dp.commission_rate, 0.10) * 100 AS commission_rate_pct,
-          COALESCE(dp.is_pilot_this_week, FALSE) AS is_pilot_this_week
-       FROM driver_profiles dp
-       LEFT JOIN driver_stats    ds ON ds.driver_id = dp.id
-       LEFT JOIN driver_wallets   w ON w.driver_id  = dp.id
-       WHERE dp.id = $1
-       LIMIT 1`,
-      [driverId]
-    );
+    const profile = await db.selectOne('driver_profiles', { id: driverId });
+    const commPct = parseFloat(((profile && profile.commission_rate) || 0.10) * 100);
 
-    // Calculate today's stats from delivery trips separately
-    const todayResult = await db.query(
-      `SELECT
-          COUNT(*) FILTER (WHERE dt.completed_at AT TIME ZONE 'Asia/Kolkata' >= CURRENT_DATE) AS today_orders,
-          COALESCE(SUM(CASE
-            WHEN dt.completed_at AT TIME ZONE 'Asia/Kolkata' >= CURRENT_DATE
-            THEN dt.payout_amount ELSE 0 END), 0) AS today_gross
-       FROM delivery_trips dt
-       WHERE dt.driver_id = $1 AND dt.status = 'delivered'`,
-      [driverId]
-    );
+    let agg = {
+      today_orders: 0,
+      today_gross: 0,
+      weekly_orders: 0,
+      weekly_gross: 0,
+      total_orders: 0,
+      total_gross: 0,
+    };
 
-    const r = result.rows[0] || {};
-    const todayData = todayResult.rows[0] || {};
-    const commPct = parseFloat(r.commission_rate_pct || 10);
+    if (await tableExists('delivery_trips')) {
+      const aggResult = await db.query(
+        `SELECT
+            COUNT(*) FILTER (WHERE status = 'delivered' AND completed_at AT TIME ZONE 'Asia/Kolkata' >= CURRENT_DATE) AS today_orders,
+            COALESCE(SUM(CASE WHEN status = 'delivered' AND completed_at AT TIME ZONE 'Asia/Kolkata' >= CURRENT_DATE THEN payout_amount ELSE 0 END), 0) AS today_gross,
+            COUNT(*) FILTER (WHERE status = 'delivered' AND completed_at >= date_trunc('week', NOW())) AS weekly_orders,
+            COALESCE(SUM(CASE WHEN status = 'delivered' AND completed_at >= date_trunc('week', NOW()) THEN payout_amount ELSE 0 END), 0) AS weekly_gross,
+            COUNT(*) FILTER (WHERE status = 'delivered') AS total_orders,
+            COALESCE(SUM(CASE WHEN status = 'delivered' THEN payout_amount ELSE 0 END), 0) AS total_gross
+         FROM delivery_trips
+         WHERE driver_id = $1`,
+        [driverId]
+      );
+      agg = aggResult.rows[0] || agg;
+    }
+
+    const todayGross = parseFloat(agg.today_gross || 0);
+    const weeklyGross = parseFloat(agg.weekly_gross || 0);
+    const totalGross = parseFloat(agg.total_gross || 0);
+
+    const todayCommission = parseFloat((todayGross * (commPct / 100)).toFixed(2));
+    const weeklyCommission = parseFloat((weeklyGross * (commPct / 100)).toFixed(2));
+    const totalCommission = parseFloat((totalGross * (commPct / 100)).toFixed(2));
+
+    const todayNet = parseFloat((todayGross - todayCommission).toFixed(2));
+    const weeklyNet = parseFloat((weeklyGross - weeklyCommission).toFixed(2));
+    const totalNet = parseFloat((totalGross - totalCommission).toFixed(2));
 
     return reply.send({
       success: true,
@@ -174,40 +237,43 @@ async function getEarningsSummary(request, reply) {
         commissionRatePct: commPct,
 
         today: {
-          gross:          parseFloat(todayData.today_gross      || 0),
-          commission:     0,
-          net:            parseFloat(r.today_net        || 0),
-          orders:         parseInt(todayData.today_orders       || 0, 10),
+          gross:          todayGross,
+          commission:     todayCommission,
+          net:            todayNet,
+          orders:         parseInt(agg.today_orders || 0, 10),
           active_minutes: 0,
         },
 
         weekly: {
-          gross:            parseFloat(r.weekly_gross       || 0),
-          commission:       parseFloat(r.weekly_commission  || 0),
-          net:              parseFloat(r.weekly_net         || 0),
-          earnings:         parseFloat(r.weekly_net         || 0), // alias
-          orders:           parseInt(r.weekly_orders_completed || 0, 10),
+          gross:            weeklyGross,
+          commission:       weeklyCommission,
+          net:              weeklyNet,
+          earnings:         weeklyNet, // alias
+          orders:           parseInt(agg.weekly_orders || 0, 10),
           accepted:         0,
-          completed:        parseInt(r.weekly_orders_completed || 0, 10),
-          login_minutes:    parseInt(r.weekly_login_minutes    || 0, 10),
-          login_hours:      parseFloat(((r.weekly_login_minutes || 0) / 60).toFixed(2)),
-          completion_score: parseFloat(r.weekly_completion_score || 0),
+          completed:        parseInt(agg.weekly_orders || 0, 10),
+          login_minutes:    0,
+          login_hours:      0,
+          completion_score: 0,
         },
 
         total: {
-          gross:      parseFloat(r.total_gross      || 0),
-          commission: parseFloat(r.total_commission || 0),
-          net:        parseFloat(r.total_net        || 0),
-          earnings:   parseFloat(r.total_net        || 0), // alias
-          orders:     parseInt(r.total_orders_completed || 0, 10),
+          gross:      totalGross,
+          commission: totalCommission,
+          net:        totalNet,
+          earnings:   totalNet, // alias
+          orders:     parseInt(agg.total_orders || 0, 10),
         },
 
-        is_pilot_this_week: r.is_pilot_this_week || false,
-        rating:             parseFloat(r.rating || 5.0),
+        is_pilot_this_week: false,
+        rating:             parseFloat((profile && profile.rating) || 5.0),
       },
     });
   } catch (error) {
     request.log.error('getEarningsSummary error:', error);
+    if (isSchemaDriftError(error)) {
+      return reply.send({ success: true, data: emptyEarningsSummary() });
+    }
     return reply.code(500).send({ success: false, message: 'Failed to fetch summary: ' + error.message });
   }
 }

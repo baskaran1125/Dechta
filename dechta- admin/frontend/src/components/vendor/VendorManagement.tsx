@@ -54,7 +54,7 @@ export default function VendorManagement({ vendors, vendorsLoading, catalog, cat
                             </Button>
                             <div>
                                 <h3 className="text-xl font-bold text-gray-900">{selectedVendor.name}</h3>
-                                <p className="text-sm text-gray-500">
+                                <div className="text-sm text-gray-500">
                                     {selectedVendor.email} · {selectedVendor.phone || 'No phone'}
                                     <span className="ml-2">
                                         <StatusBadge
@@ -62,7 +62,7 @@ export default function VendorManagement({ vendors, vendorsLoading, catalog, cat
                                             colorClass={selectedVendor.verificationStatus === 'verified' ? 'bg-green-100 text-green-700' : 'bg-yellow-100 text-yellow-700'}
                                         />
                                     </span>
-                                </p>
+                                </div>
                             </div>
                         </div>
 

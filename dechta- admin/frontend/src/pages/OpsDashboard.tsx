@@ -1,7 +1,7 @@
 import { useAuth } from "@/features/auth/useAuth";
 import { useLocation } from "wouter";
 import { Loader2, Search } from "lucide-react";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useOpsData, type DateRange, type DateRangeKey } from "@/hooks/useOpsData";
@@ -359,6 +359,12 @@ export default function OpsDashboard() {
         };
     }, [opsData, searchQuery]);
 
+    useEffect(() => {
+        if (!authLoading && (!user || user.role !== "admin")) {
+            setLocation("/auth");
+        }
+    }, [authLoading, user, setLocation]);
+
     if (authLoading) {
         return (
             <div className="min-h-screen flex justify-center items-center">
@@ -368,7 +374,6 @@ export default function OpsDashboard() {
     }
 
     if (!user || user.role !== "admin") {
-        setLocation("/auth");
         return null;
     }
 
@@ -641,6 +646,10 @@ export default function OpsDashboard() {
                                 pendingWorkersLoading={data.pendingWorkersLoading}
                                 allWorkers={data.allWorkers}
                                 allWorkersLoading={data.allWorkersLoading}
+                                pendingDrivers={data.pendingDrivers}
+                                pendingDriversLoading={data.pendingDriversLoading}
+                                allDrivers={data.allDriversOnboarding}
+                                allDriversLoading={data.allDriversOnboardingLoading}
                             />
                         )}
 

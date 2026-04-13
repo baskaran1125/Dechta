@@ -1,6 +1,62 @@
 // src/services/otpService.js
 const axios = require('axios');
+const { v4: uuidv4 } = require('uuid');
 const db = require('../config/database');
+
+let otpTableReadyPromise = null;
+
+async function ensureOtpTable() {
+  if (!otpTableReadyPromise) {
+    otpTableReadyPromise = (async () => {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS otp_verification (
+          id uuid PRIMARY KEY,
+          mobile_number varchar(20) UNIQUE NOT NULL,
+          phone varchar(20),
+          otp varchar(6) NOT NULL,
+          is_verified boolean DEFAULT false,
+          attempts integer DEFAULT 0,
+          expires_at timestamptz NOT NULL,
+          created_at timestamptz DEFAULT now(),
+          updated_at timestamptz DEFAULT now()
+        );
+      `);
+
+      // If the table already existed with timestamp (without timezone),
+      // convert to timestamptz to avoid instant-expiry bugs in non-UTC timezones.
+      await db.query(`
+        ALTER TABLE otp_verification
+        ALTER COLUMN expires_at TYPE timestamptz
+        USING expires_at AT TIME ZONE 'UTC';
+      `).catch(() => {});
+
+      await db.query(`
+        ALTER TABLE otp_verification
+        ALTER COLUMN created_at TYPE timestamptz
+        USING created_at AT TIME ZONE 'UTC';
+      `).catch(() => {});
+
+      await db.query(`
+        ALTER TABLE otp_verification
+        ALTER COLUMN updated_at TYPE timestamptz
+        USING updated_at AT TIME ZONE 'UTC';
+      `).catch(() => {});
+
+      await db.query(
+        'CREATE INDEX IF NOT EXISTS idx_otp_mobile ON otp_verification(mobile_number);'
+      );
+
+      await db.query(
+        'CREATE INDEX IF NOT EXISTS idx_otp_expires_at ON otp_verification(expires_at);'
+      );
+    })().catch((error) => {
+      otpTableReadyPromise = null;
+      throw error;
+    });
+  }
+
+  return otpTableReadyPromise;
+}
 
 // ──────────────────────────────────────────────────────────────
 // Generate a 4-digit OTP
@@ -102,6 +158,8 @@ async function sendOtp(mobileNumber) {
     console.log(`[OTP] Creating OTP - Expires: ${expiresAtISO} (${expiresAtMs}ms), Expiry Minutes: ${expiryMinutes}`);
   }
 
+  await ensureOtpTable();
+
   // Store OTP in DB (upsert on mobile_number)
   try {
     // Try to update existing OTP record
@@ -124,12 +182,15 @@ async function sendOtp(mobileNumber) {
     } else {
       // Insert new record if doesn't exist
       const insertResult = await db.insert('otp_verification', {
+        id: uuidv4(),
         mobile_number: mobileNumber,
+        phone: mobileNumber,
         otp,
         is_verified: false,
         attempts: 0,
         expires_at: expiresAtISO,
         created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
       });
       if (!insertResult || !insertResult.id) {
         throw new Error('Failed to insert OTP record in database');
@@ -186,6 +247,8 @@ async function verifyOtp(mobileNumber, enteredOtp) {
   }
 
   try {
+    await ensureOtpTable();
+
     // Fetch the MOST RECENT unverified OTP for this mobile (not expired)
     const records = await db.selectMany('otp_verification', 
       { 

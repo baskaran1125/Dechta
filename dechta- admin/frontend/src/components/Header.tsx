@@ -16,7 +16,6 @@ export default function Header({ email, theme, onToggleTheme, onOpenProfile, onO
     const { isScrolled } = useScrollPosition();
 
     // Debug log
-    console.log('Header render - isScrolled:', isScrolled);
 
     return (
         <header className={`fixed left-0 right-0 z-50 transition-all duration-300 ${

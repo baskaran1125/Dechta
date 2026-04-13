@@ -15,6 +15,13 @@ const pool = new Pool({
 
 // ── SQL-injection guard: allowlist of valid tables and sortable columns ─────
 const ALLOWED_TABLES = new Set([
+  // Core shared tables
+  'users','otp_verification','otp_verifications','addresses','location_updates',
+  'bank_accounts','user_documents','jobs','catalog_items','products','vendor_inventory','vehicles',
+  'orders','deliveries','wallets','transactions','ratings','support_tickets',
+  'conversations','messages','notifications','vehicle_pricing','service_pricing',
+  'banners','app_settings','admin_profiles','admin_activity_logs',
+
   // Driver tables
   'driver_profiles','driver_stats','driver_vehicles','driver_bank_accounts',
   'driver_documentss','driver_wallets','driver_transactions','driver_notifications',
@@ -25,8 +32,9 @@ const ALLOWED_TABLES = new Set([
   'aviation_ranks','driver_payment_orders',
   'driver_withdrawal_requests','driver_support_tickets',
   // Vendor tables
-  'vendor_profiles','vendor_products','vendor_invoices',
-  'vendor_settlements','vendor_support_tickets','vendor_queries',
+  'vendors','vendor_profiles','vendor_products','vendor_invoices','vendor_wallets',
+  'vendor_payment_orders','vendor_withdrawals','vendor_settlements',
+  'vendor_support_tickets','vendor_queries',
 ]);
 
 const ALLOWED_ORDER_BY = new Set([

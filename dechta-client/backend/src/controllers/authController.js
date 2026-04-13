@@ -1,88 +1,146 @@
 'use strict';
 
-const jwt          = require('jsonwebtoken');
-const pool         = require('../config/db');
-const otpService   = require('../services/otp.service');
+const jwt = require('jsonwebtoken');
+const pool = require('../config/db');
+const otpService = require('../services/otp.service');
 const asyncHandler = require('../utils/asyncHandler');
-const { ok, err }  = require('../utils/response');
+const { ok, err } = require('../utils/response');
 
-// ── POST /api/auth/send-otp ──────────────────────────────────
+function signToken(payload) {
+  return jwt.sign(payload, process.env.JWT_SECRET, {
+    expiresIn: process.env.JWT_EXPIRES_IN || '30d',
+  });
+}
+
+async function ensureClientUserAndProfile({ phone, name = '', email = null, avatarUrl = null }) {
+  const phoneText = String(phone);
+
+  const userRes = await pool.query(
+    `SELECT id, phone_number, email
+     FROM users
+     WHERE phone_number = $1
+     LIMIT 1`,
+    [phoneText]
+  );
+
+  let userId;
+  if (userRes.rows.length) {
+    const existingUser = userRes.rows[0];
+    userId = existingUser.id;
+
+    await pool.query(
+      `UPDATE users
+       SET email = COALESCE($1, email),
+           is_verified = true,
+           status = 'active'
+       WHERE id = $2`,
+      [email, userId]
+    );
+  } else {
+    const insertedUser = await pool.query(
+      `INSERT INTO users (phone_number, email, user_type, status, is_verified, is_approved, profile_complete)
+       VALUES ($1, $2, 'client', 'active', true, true, true)
+       RETURNING id`,
+      [phoneText, email]
+    );
+    userId = insertedUser.rows[0].id;
+  }
+
+  const profileRes = await pool.query(
+    `SELECT id, full_name, avatar_url
+     FROM client_profiles
+     WHERE user_id = $1
+     LIMIT 1`,
+    [userId]
+  );
+
+  if (profileRes.rows.length) {
+    await pool.query(
+      `UPDATE client_profiles
+       SET full_name = COALESCE(NULLIF($1, ''), full_name),
+           avatar_url = COALESCE($2, avatar_url)
+       WHERE user_id = $3`,
+      [name || '', avatarUrl, userId]
+    );
+  } else {
+    await pool.query(
+      `INSERT INTO client_profiles (user_id, full_name, avatar_url)
+       VALUES ($1, $2, $3)`,
+      [userId, name || 'Client User', avatarUrl]
+    );
+  }
+
+  const finalUser = await pool.query(
+    `SELECT
+        u.id,
+        u.phone_number AS phone,
+        u.email,
+        cp.full_name,
+        cp.avatar_url
+     FROM users u
+     LEFT JOIN client_profiles cp ON cp.user_id = u.id
+     WHERE u.id = $1`,
+    [userId]
+  );
+
+  return finalUser.rows[0];
+}
+
+// POST /api/auth/send-otp
 const sendOtp = asyncHandler(async (req, res) => {
   const { phone } = req.body;
 
-  if (!phone || !/^\d{10}$/.test(String(phone)))
+  if (!phone || !/^\d{10}$/.test(String(phone))) {
     return err(res, 'Valid 10-digit phone number required', 400);
+  }
 
   await otpService.generateOtp(String(phone));
-
-  return ok(res, { phone }, 'OTP sent. Use 1234 for testing.');
+  return ok(res, { phone: String(phone) }, 'OTP sent. Use 1234 for testing.');
 });
 
-// ── POST /api/auth/verify-otp ────────────────────────────────
+// POST /api/auth/verify-otp
 const verifyOtp = asyncHandler(async (req, res) => {
   const { phone, otp, name } = req.body;
 
-  if (!phone || !otp)
-    return err(res, 'Phone and OTP are required', 400);
+  if (!phone || !otp) return err(res, 'Phone and OTP are required', 400);
 
   const result = await otpService.verifyOtp(String(phone), String(otp));
-  if (!result.valid)
-    return err(res, result.reason, 400);
+  if (!result.valid) return err(res, result.reason, 400);
 
-  // ── Safe upsert: cprofiles.phone is NUMERIC with no unique constraint ──
-  // We use phone_text column (VARCHAR, unique) added by migration.sql
-  const existing = await pool.query(
-    `SELECT * FROM cprofiles WHERE phone_text = $1 LIMIT 1`,
-    [String(phone)]
+  const user = await ensureClientUserAndProfile({
+    phone: String(phone),
+    name: name || '',
+  });
+
+  const token = signToken({
+    userId: user.id,
+    phone: user.phone,
+    name: user.full_name || '',
+    email: user.email || '',
+    userType: 'client',
+  });
+
+  return ok(
+    res,
+    {
+      token,
+      user: {
+        id: user.id,
+        phone: user.phone,
+        name: user.full_name || '',
+        email: user.email || null,
+        avatar_url: user.avatar_url || null,
+      },
+    },
+    'Login successful'
   );
-
-  let user;
-  if (existing.rows.length > 0) {
-    const updated = await pool.query(
-      `UPDATE cprofiles
-       SET full_name = COALESCE(NULLIF($1, ''), full_name)
-       WHERE phone_text = $2
-       RETURNING *`,
-      [name || '', String(phone)]
-    );
-    user = updated.rows[0];
-  } else {
-    const inserted = await pool.query(
-      `INSERT INTO cprofiles (phone, phone_text, full_name, created_at)
-       VALUES ($1, $2, $3, NOW())
-       RETURNING *`,
-      [Number(phone), String(phone), name || '']
-    );
-    user = inserted.rows[0];
-  }
-
-  const token = jwt.sign(
-    { userId: user.id, phone: String(phone), name: user.full_name || '' },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
-  );
-
-  return ok(res, {
-    token,
-    user: {
-      id:    user.id,
-      phone: String(phone),
-      name:  user.full_name || '',
-      email: user.email || null,
-    }
-  }, 'Login successful');
 });
 
-// ══════════════════════════════════════════════════════════════
-// ── POST /api/auth/google — Google Sign-In with ID Token ─────
-// ══════════════════════════════════════════════════════════════
+// POST /api/auth/google
 const googleAuth = asyncHandler(async (req, res) => {
   const { idToken } = req.body;
+  if (!idToken) return err(res, 'Google ID token is required', 400);
 
-  if (!idToken)
-    return err(res, 'Google ID token is required', 400);
-
-  // ── Step 1: Verify the ID token with Google ────────────────
   let payload;
   try {
     const verifyUrl = `https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`;
@@ -90,129 +148,79 @@ const googleAuth = asyncHandler(async (req, res) => {
     payload = await response.json();
 
     if (payload.error_description) {
-      console.error('[GoogleAuth] Token verification failed:', payload.error_description);
       return err(res, 'Invalid Google token', 401);
     }
-
-    // Verify audience matches our client ID
-    const clientId = process.env.GOOGLE_CLIENT_ID;
-    if (clientId && clientId !== 'your_google_client_id_here' && payload.aud !== clientId) {
-      console.error('[GoogleAuth] Token audience mismatch:', payload.aud, '!==', clientId);
-      return err(res, 'Token audience mismatch', 401);
-    }
   } catch (e) {
-    console.error('[GoogleAuth] Token verification error:', e.message);
     return err(res, 'Failed to verify Google token', 500);
   }
 
-  const googleId   = payload.sub;
-  const email      = payload.email;
-  const fullName   = payload.name || '';
-  const avatarUrl  = payload.picture ? JSON.stringify(payload.picture) : null;
+  const googleId = payload.sub;
+  const email = payload.email || null;
+  const fullName = payload.name || '';
+  const avatarUrl = payload.picture || null;
 
   if (!googleId || !email) {
     return err(res, 'Invalid token payload — missing sub or email', 400);
   }
 
-  // ── Step 2: Find or create user ────────────────────────────
-  let user;
-  let isNewUser = false;
+  const user = await ensureClientUserAndProfile({
+    phone: payload.phone_number || `g-${googleId.slice(0, 10)}`,
+    name: fullName,
+    email,
+    avatarUrl,
+  });
 
-  // Check by google_id first (returning user)
-  const byGoogleId = await pool.query(
-    `SELECT * FROM cprofiles WHERE google_id = $1 LIMIT 1`,
-    [googleId]
+  // Keep OAuth linkage in unified schema
+  await pool.query(
+    `INSERT INTO oauth_credentials (user_id, provider, provider_id, provider_email, avatar_url)
+     VALUES ($1, 'google', $2, $3, $4)
+     ON CONFLICT (provider_id)
+     DO UPDATE SET
+       provider_email = EXCLUDED.provider_email,
+       avatar_url = EXCLUDED.avatar_url,
+       updated_at = NOW()`,
+    [user.id, googleId, email, avatarUrl]
   );
 
-  if (byGoogleId.rows.length > 0) {
-    // ── Returning Google user — update name/avatar if changed ─
-    user = byGoogleId.rows[0];
-    await pool.query(
-      `UPDATE cprofiles
-       SET full_name  = COALESCE(NULLIF($1, ''), full_name),
-           avatar_url = COALESCE($2::jsonb, avatar_url),
-           email      = COALESCE($3, email)
-       WHERE google_id = $4`,
-      [fullName, avatarUrl, email, googleId]
-    );
-    user.full_name  = fullName || user.full_name;
-    user.avatar_url = avatarUrl || user.avatar_url;
-    user.email      = email || user.email;
-  } else {
-    // Check by email (user may have registered via phone with same email)
-    const byEmail = await pool.query(
-      `SELECT * FROM cprofiles WHERE email = $1 LIMIT 1`,
-      [email]
-    );
+  const token = signToken({
+    userId: user.id,
+    phone: user.phone,
+    name: user.full_name || '',
+    email: user.email || '',
+    userType: 'client',
+  });
 
-    if (byEmail.rows.length > 0) {
-      // ── Link Google ID to existing account ──────────────────
-      user = byEmail.rows[0];
-      await pool.query(
-        `UPDATE cprofiles
-         SET google_id  = $1,
-             avatar_url = COALESCE($2::jsonb, avatar_url),
-             full_name  = COALESCE(NULLIF($3, ''), full_name)
-         WHERE id = $4`,
-        [googleId, avatarUrl, fullName, user.id]
-      );
-      user.google_id  = googleId;
-      user.avatar_url = avatarUrl || user.avatar_url;
-    } else {
-      // ── Brand new user via Google ────────────────────────────
-      const inserted = await pool.query(
-        `INSERT INTO cprofiles (google_id, email, full_name, avatar_url, created_at)
-         VALUES ($1, $2, $3, $4::jsonb, NOW())
-         RETURNING *`,
-        [googleId, email, fullName, avatarUrl]
-      );
-      user = inserted.rows[0];
-      isNewUser = true;
-    }
-  }
-
-  // ── Step 3: Issue JWT ──────────────────────────────────────
-  const token = jwt.sign(
+  return ok(
+    res,
     {
-      userId: user.id,
-      phone:  user.phone_text || '',
-      name:   user.full_name || '',
-      email:  user.email || email,
+      token,
+      isNewUser: false,
+      user: {
+        id: user.id,
+        phone: user.phone,
+        name: user.full_name || fullName,
+        email: user.email || email,
+        avatar_url: user.avatar_url || avatarUrl,
+        google_id: googleId,
+      },
     },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
+    'Google login successful'
   );
-
-  // Parse avatar_url from jsonb to plain string
-  const userAvatarUrl = typeof user.avatar_url === 'string' ? user.avatar_url : (user.avatar_url || null);
-
-  return ok(res, {
-    token,
-    isNewUser,
-    user: {
-      id:         user.id,
-      phone:      user.phone_text || '',
-      name:       user.full_name || fullName,
-      email:      user.email || email,
-      avatar_url: userAvatarUrl,
-      google_id:  googleId,
-    }
-  }, isNewUser ? 'Account created via Google' : 'Google login successful');
 });
 
-// ── PUT /api/auth/google/complete — Save phone after Google sign-in ──
+// PUT /api/auth/google/complete
 const completeGoogleProfile = asyncHandler(async (req, res) => {
   const userId = req.user.userId;
   const { phone, name } = req.body;
 
-  if (!phone || !/^\d{10}$/.test(String(phone)))
+  if (!phone || !/^\d{10}$/.test(String(phone))) {
     return err(res, 'Valid 10-digit phone number required', 400);
+  }
 
   const phoneStr = String(phone);
 
-  // Check if phone is already taken by another user
   const existing = await pool.query(
-    `SELECT id FROM cprofiles WHERE phone_text = $1 AND id != $2 LIMIT 1`,
+    `SELECT id FROM users WHERE phone_number = $1 AND id != $2 LIMIT 1`,
     [phoneStr, userId]
   );
 
@@ -220,58 +228,107 @@ const completeGoogleProfile = asyncHandler(async (req, res) => {
     return err(res, 'This phone number is already linked to another account', 409);
   }
 
+  await pool.query(
+    `UPDATE users SET phone_number = $1 WHERE id = $2`,
+    [phoneStr, userId]
+  );
+
+  await pool.query(
+    `UPDATE client_profiles
+     SET full_name = COALESCE(NULLIF($1, ''), full_name)
+     WHERE user_id = $2`,
+    [name || '', userId]
+  );
+
   const { rows } = await pool.query(
-    `UPDATE cprofiles
-     SET phone      = $1,
-         phone_text = $2,
-         full_name  = COALESCE(NULLIF($3, ''), full_name)
-     WHERE id = $4
-     RETURNING id, phone_text AS phone, full_name, email, avatar_url, google_id`,
-    [Number(phoneStr), phoneStr, name || '', userId]
+    `SELECT
+        u.id,
+        u.phone_number AS phone,
+        u.email,
+        cp.full_name,
+        cp.avatar_url
+     FROM users u
+     LEFT JOIN client_profiles cp ON cp.user_id = u.id
+     WHERE u.id = $1`,
+    [userId]
   );
 
   if (!rows.length) return err(res, 'User not found', 404);
 
-  // Re-issue JWT with updated phone
   const user = rows[0];
-  const token = jwt.sign(
-    {
-      userId: user.id,
-      phone:  user.phone || '',
-      name:   user.full_name || '',
-      email:  user.email || '',
-    },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN || '30d' }
-  );
+  const token = signToken({
+    userId: user.id,
+    phone: user.phone,
+    name: user.full_name || '',
+    email: user.email || '',
+    userType: 'client',
+  });
 
   return ok(res, { token, user }, 'Profile completed');
 });
 
-// ── GET /api/auth/profile (protected) ───────────────────────
+// GET /api/auth/profile
 const getProfile = asyncHandler(async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT id, phone_text AS phone, full_name, email, avatar_url, google_id, created_at
-     FROM cprofiles WHERE id = $1`,
+    `SELECT
+        u.id,
+        u.phone_number AS phone,
+        u.email,
+        cp.full_name,
+        cp.avatar_url,
+        u.created_at
+     FROM users u
+     LEFT JOIN client_profiles cp ON cp.user_id = u.id
+     WHERE u.id = $1`,
     [req.user.userId]
   );
+
   if (!rows.length) return err(res, 'User not found', 404);
   return ok(res, rows[0]);
 });
 
-// ── PUT /api/auth/profile (protected) ────────────────────────
+// PUT /api/auth/profile
 const updateProfile = asyncHandler(async (req, res) => {
   const { name, email } = req.body;
-  const { rows } = await pool.query(
-    `UPDATE cprofiles
-     SET full_name = COALESCE(NULLIF($1,''), full_name),
-         email     = COALESCE(NULLIF($2,''), email)
-     WHERE id = $3
-     RETURNING id, phone_text AS phone, full_name, email, avatar_url`,
-    [name || '', email || '', req.user.userId]
+  const userId = req.user.userId;
+
+  await pool.query(
+    `UPDATE users
+     SET email = COALESCE(NULLIF($1, ''), email)
+     WHERE id = $2`,
+    [email || '', userId]
   );
+
+  await pool.query(
+    `UPDATE client_profiles
+     SET full_name = COALESCE(NULLIF($1, ''), full_name)
+     WHERE user_id = $2`,
+    [name || '', userId]
+  );
+
+  const { rows } = await pool.query(
+    `SELECT
+        u.id,
+        u.phone_number AS phone,
+        u.email,
+        cp.full_name,
+        cp.avatar_url
+     FROM users u
+     LEFT JOIN client_profiles cp ON cp.user_id = u.id
+     WHERE u.id = $1`,
+    [userId]
+  );
+
   if (!rows.length) return err(res, 'User not found', 404);
   return ok(res, rows[0], 'Profile updated');
 });
 
-module.exports = { sendOtp, verifyOtp, googleAuth, completeGoogleProfile, getProfile, updateProfile };
+module.exports = {
+  sendOtp,
+  verifyOtp,
+  googleAuth,
+  completeGoogleProfile,
+  getProfile,
+  updateProfile,
+};
+

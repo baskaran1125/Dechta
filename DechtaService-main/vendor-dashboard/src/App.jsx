@@ -27,6 +27,7 @@ import {
   getInvoices, createInvoice,
   getSettlements,
 } from './api/apiClient';
+import { getCurrentLocation, reverseGeocodeCoordinates } from './utils/locationUtils';
 
 const NAV = [
   { id: 'home',     label: 'Dashboard', icon: <Icons.Home /> },
@@ -80,6 +81,41 @@ const App = () => {
     }, 30000); // poll every 30 seconds
     return () => clearInterval(interval);
   }, [isAuth]);
+
+  useEffect(() => {
+    const syncVendorLocation = async () => {
+      if (selectedRole !== 'vendor' || !isAuth) return;
+
+      try {
+        const gps = await getCurrentLocation();
+        const resolved = await reverseGeocodeCoordinates(gps.lat, gps.lng).catch(() => null);
+        const locationLabel =
+          resolved?.displayName ||
+          [resolved?.area, resolved?.city, resolved?.state].filter(Boolean).join(', ') ||
+          `Lat ${Number(gps.lat).toFixed(5)}, Lng ${Number(gps.lng).toFixed(5)}`;
+
+        const payload = {
+          latitude: gps.lat,
+          longitude: gps.lng,
+          locationLabel,
+        };
+
+        if ((!vendor?.address || !String(vendor.address).trim()) && resolved?.displayName) {
+          payload.address = resolved.displayName;
+        }
+
+        const res = await updateProfile(payload);
+        const nextVendor = res?.data?.vendor || res?.data?.data || res?.data || {};
+        if (Object.keys(nextVendor).length) {
+          setVendor(nextVendor);
+        }
+      } catch {
+        notify('Please turn on location to improve delivery distance and charge calculation.', 'info');
+      }
+    };
+
+    syncVendorLocation();
+  }, [selectedRole, isAuth]);
 
   const notify = (msg, type = 'info') => {
     const id = Date.now() + Math.random();

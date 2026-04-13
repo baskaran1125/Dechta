@@ -22,6 +22,25 @@ const PERIOD_LABELS = {
   '1year':  'Last 1 Year',
 };
 
+const normalizeOrderStatus = (order) => {
+  const raw = String(order?.normalized_status || order?.normalizedStatus || order?.status || '').trim().toLowerCase();
+  if (!raw) return 'pending';
+  if (['pending', 'placed'].includes(raw)) return 'pending';
+  if (['confirmed', 'processing', 'packed'].includes(raw)) return 'confirmed';
+  if (['assigned', 'accepted'].includes(raw)) return 'assigned';
+  if (['picked_up', 'arrived_pickup', 'out for delivery', 'arrived_dropoff', 'shipped', 'dispatched', 'in_transit', 'live'].includes(raw)) return 'in_transit';
+  if (['delivered', 'completed', 'done'].includes(raw)) return 'delivered';
+  if (['cancelled', 'canceled', 'missed', 'returned'].includes(raw)) return 'cancelled';
+  return raw;
+};
+
+const toUiStatus = (normalizedStatus) => {
+  if (normalizedStatus === 'delivered') return 'Completed';
+  if (['in_transit', 'assigned', 'confirmed'].includes(normalizedStatus)) return 'Live';
+  if (normalizedStatus === 'cancelled') return 'Cancelled';
+  return 'Pending';
+};
+
 // ── status badge ─────────────────────────────────────────────
 const StatusBadge = ({ status }) => {
   const map = {
@@ -73,7 +92,7 @@ const Dashboard = ({ products, orders, setView }) => {
   }, [period]);
 
   // Pending count always from live orders prop (real-time)
-  const pendingCount = orders.filter(o => o.status === 'Pending').length;
+  const pendingCount = orders.filter(o => normalizeOrderStatus(o) === 'pending').length;
 
   // Best performer display
   const bestProductName = stats?.bestProduct?.product_name || null;
@@ -279,7 +298,7 @@ const Dashboard = ({ products, orders, setView }) => {
                       ₹ {Number(o.totalAmount || o.total_amount || 0).toLocaleString('en-IN')}
                     </td>
                     <td className="px-5 py-3 text-center">
-                      <StatusBadge status={o.status} />
+                      <StatusBadge status={toUiStatus(normalizeOrderStatus(o))} />
                     </td>
                   </tr>
                 ))

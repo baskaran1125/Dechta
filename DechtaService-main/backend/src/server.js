@@ -14,17 +14,32 @@ function parseOriginList(value) {
     .filter(Boolean);
 }
 
+function isLocalDevOrigin(origin) {
+  try {
+    const parsedOrigin = new URL(origin);
+    const isLocalHost = parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1';
+    const isHttpProtocol = parsedOrigin.protocol === 'http:' || parsedOrigin.protocol === 'https:';
+    return isLocalHost && isHttpProtocol;
+  } catch {
+    return false;
+  }
+}
+
 const configuredOrigins = parseOriginList(process.env.FRONTEND_URL);
 const devOrigins = [
   'http://localhost:3000',
   'http://localhost:5000',
+  'http://localhost:5001',
   'http://localhost:5173',
   'http://localhost:5174',
+  'http://localhost:5175',
   'http://localhost:8081',
   'http://127.0.0.1:3000',
   'http://127.0.0.1:5000',
+  'http://127.0.0.1:5001',
   'http://127.0.0.1:5173',
   'http://127.0.0.1:5174',
+  'http://127.0.0.1:5175',
   'http://127.0.0.1:8081',
 ];
 const allowedOrigins = isProduction
@@ -33,6 +48,7 @@ const allowedOrigins = isProduction
 
 function isAllowedOrigin(origin) {
   if (!origin) return true; // mobile/native clients may not send Origin
+  if (!isProduction && isLocalDevOrigin(origin)) return true;
   return allowedOrigins.includes(origin);
 }
 

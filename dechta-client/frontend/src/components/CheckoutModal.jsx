@@ -4,6 +4,7 @@ import { useCart } from '../contexts/CartContext';
 import { useAuth } from '../contexts/AuthContext';
 import { hardware } from '../data/products';
 import { fetchDeliveryCharge, fetchVehiclePricing } from '../api/apiClient';
+import { getCurrentLocation, reverseGeocodeCoordinates } from '../utils/distanceCalculator';
 
 const AutoRickshawIcon = ({ className }) => (
     <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className}>
@@ -77,8 +78,16 @@ export default function CheckoutModal({ open, onClose, onPay }) {
 
     // Address modal state
     const [showAddrForm, setShowAddrForm] = useState(false);
-    const [addrTag, setAddrTag] = useState('Home');
-    const [addrText, setAddrText] = useState('');
+    const [addrTag, setAddrTag] = useState('home');
+    const [addrLine1, setAddrLine1] = useState('');
+    const [addrArea, setAddrArea] = useState('');
+    const [addrLandmark, setAddrLandmark] = useState('');
+    const [addrCity, setAddrCity] = useState('');
+    const [addrState, setAddrState] = useState('');
+    const [addrPincode, setAddrPincode] = useState('');
+    const [addrLatLng, setAddrLatLng] = useState(null);
+    const [isLocatingAddress, setIsLocatingAddress] = useState(false);
+    const [addressFormError, setAddressFormError] = useState('');
 
     // New Delivery Features State
     const [isScheduled, setIsScheduled] = useState(false);
@@ -229,17 +238,86 @@ export default function CheckoutModal({ open, onClose, onPay }) {
     if (!open) return null;
 
     const selectedAddr2 = userData.addresses.find(a => a.selected);
+    const selectedAddressLat = selectedAddr2?.lat ?? selectedAddr2?.latitude ?? null;
+    const selectedAddressLng = selectedAddr2?.lng ?? selectedAddr2?.longitude ?? null;
+    const selectedVehicleCategory = vehicles.find(v =>
+        v.options.some(opt => opt.id === activeVehicleOptionId)
+    );
+    const selectedVehicleOption = selectedVehicleCategory?.options.find(opt => opt.id === activeVehicleOptionId) || null;
 
     // Suggestion items — pick items not already in cart
     const cartIds = new Set(cartItems.map(i => i.id));
     const suggestions = hardware.filter(h => !cartIds.has(h.id)).slice(0, 4);
 
-    const handleSaveAddress = () => {
-        if (!addrText.trim()) return;
-        addAddress({ tag: addrTag, text: addrText.trim() });
-        setAddrText('');
+    const resetAddressForm = () => {
         setAddrTag('home');
+        setAddrLine1('');
+        setAddrArea('');
+        setAddrLandmark('');
+        setAddrCity('');
+        setAddrState('');
+        setAddrPincode('');
+        setAddrLatLng(null);
+        setAddressFormError('');
+    };
+
+    const buildAddressText = () => {
+        const parts = [
+            addrLine1.trim(),
+            addrArea.trim(),
+            addrLandmark.trim(),
+            addrCity.trim(),
+            addrState.trim(),
+            addrPincode.trim()
+        ].filter(Boolean);
+        return parts.join(', ');
+    };
+
+    const handleSaveAddress = () => {
+        const composedAddress = buildAddressText();
+        if (!addrLine1.trim() || !addrArea.trim() || !addrCity.trim()) {
+            setAddressFormError('Please add flat/house, area, and city before saving.');
+            return;
+        }
+
+        addAddress({
+            tag: addrTag,
+            text: composedAddress,
+            lat: addrLatLng?.lat,
+            lng: addrLatLng?.lng
+        });
+        resetAddressForm();
         setShowAddrForm(false);
+    };
+
+    const handleUseCurrentLocationForAddress = async () => {
+        try {
+            setIsLocatingAddress(true);
+            setAddressFormError('');
+
+            const location = await getCurrentLocation({
+                minAccuracyMeters: 120,
+                maxSampleTimeMs: 12000
+            });
+            const resolved = await reverseGeocodeCoordinates(location.lat, location.lng);
+            const displayParts = String(resolved.displayName || '')
+                .split(',')
+                .map((part) => part.trim())
+                .filter(Boolean);
+            const fallbackArea = displayParts[0] || '';
+            const fallbackCity = displayParts[1] || '';
+
+            setAddrLatLng({ lat: location.lat, lng: location.lng });
+            setAddrArea(resolved.area || resolved.street || fallbackArea);
+            setAddrCity(resolved.city || fallbackCity);
+            setAddrState(resolved.state || '');
+            setAddrPincode(resolved.zip || '');
+            setAddressFormError('');
+        } catch (error) {
+            setAddressFormError(error?.message || 'Unable to fetch your current location.');
+        } finally {
+            setIsLocatingAddress(false);
+        }
     };
 
     const toggleVehicleType = (type) => {
@@ -346,33 +424,145 @@ export default function CheckoutModal({ open, onClose, onPay }) {
                                     </div>
                                 ))}
                             </div>
-                            <button onClick={() => setShowAddrForm(!showAddrForm)} className="text-qc-yellow font-bold text-sm mt-3 flex items-center gap-1 hover:underline">
+                            <button
+                                onClick={() => {
+                                    if (showAddrForm) {
+                                        resetAddressForm();
+                                    }
+                                    setShowAddrForm(!showAddrForm);
+                                }}
+                                className="text-qc-yellow font-bold text-sm mt-3 flex items-center gap-1 hover:underline"
+                            >
                                 + Add New Address
                             </button>
 
                             {/* Inline address form */}
                             {showAddrForm && (
-                                <div className="mt-4 p-4 bg-gray-50 dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-700 space-y-4">
+                                <div className="mt-4 p-4 md:p-5 bg-gray-50 dark:bg-slate-900 rounded-2xl border border-gray-200 dark:border-slate-700 space-y-4">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <p className="font-bold text-gray-900 dark:text-white">Deliver To</p>
+                                        <button
+                                            type="button"
+                                            onClick={handleUseCurrentLocationForAddress}
+                                            disabled={isLocatingAddress}
+                                            className="inline-flex items-center gap-2 text-xs font-bold px-3 py-2 rounded-xl bg-cyan-600 text-white hover:bg-cyan-700 disabled:opacity-70 disabled:cursor-not-allowed"
+                                        >
+                                            {isLocatingAddress ? (
+                                                <>
+                                                    <Loader className="w-3 h-3 animate-spin" />
+                                                    Locating...
+                                                </>
+                                            ) : (
+                                                <>
+                                                    <MapPin className="w-3.5 h-3.5" />
+                                                    Use Current Location
+                                                </>
+                                            )}
+                                        </button>
+                                    </div>
+
+                                    {addressFormError && (
+                                        <div className="p-3 rounded-xl border border-red-200 dark:border-red-900/30 bg-red-50 dark:bg-red-900/10 text-xs font-semibold text-red-600 dark:text-red-300">
+                                            {addressFormError}
+                                        </div>
+                                    )}
+
+                                    {!!addrArea && (
+                                        <div className="p-3 rounded-xl border border-emerald-200 dark:border-emerald-900/30 bg-emerald-50 dark:bg-emerald-900/10">
+                                            <p className="text-[10px] font-black uppercase tracking-wide text-emerald-700 dark:text-emerald-300">Detected Area</p>
+                                            <p className="text-sm font-bold text-emerald-900 dark:text-emerald-100 mt-1">{addrArea}{addrCity ? `, ${addrCity}` : ''}</p>
+                                            {addrState && <p className="text-xs text-emerald-700/80 dark:text-emerald-300/80 mt-0.5">{addrState}{addrPincode ? ` - ${addrPincode}` : ''}</p>}
+                                        </div>
+                                    )}
+
                                     <div>
-                                        <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Tag</label>
+                                        <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">Flat / House / Building</label>
+                                        <input
+                                            type="text"
+                                            value={addrLine1}
+                                            onChange={(e) => setAddrLine1(e.target.value)}
+                                            className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                            placeholder="Flat no, Building name"
+                                        />
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">Area / Locality</label>
+                                        <input
+                                            type="text"
+                                            value={addrArea}
+                                            onChange={(e) => setAddrArea(e.target.value)}
+                                            className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                            placeholder="Area, Sector, Colony"
+                                        />
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">Landmark (optional)</label>
+                                        <input
+                                            type="text"
+                                            value={addrLandmark}
+                                            onChange={(e) => setAddrLandmark(e.target.value)}
+                                            className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                            placeholder="Near metro, school, hospital"
+                                        />
+                                    </div>
+
+                                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                        <div className="md:col-span-1">
+                                            <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">City</label>
+                                            <input
+                                                type="text"
+                                                value={addrCity}
+                                                onChange={(e) => setAddrCity(e.target.value)}
+                                                className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                                placeholder="City"
+                                            />
+                                        </div>
+                                        <div className="md:col-span-1">
+                                            <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">State</label>
+                                            <input
+                                                type="text"
+                                                value={addrState}
+                                                onChange={(e) => setAddrState(e.target.value)}
+                                                className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                                placeholder="State"
+                                            />
+                                        </div>
+                                        <div className="md:col-span-1">
+                                            <label className="block text-[10px] font-black text-gray-500 dark:text-gray-400 uppercase mb-1">Pincode</label>
+                                            <input
+                                                type="text"
+                                                value={addrPincode}
+                                                onChange={(e) => setAddrPincode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                                                className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                                                placeholder="6-digit pincode"
+                                            />
+                                        </div>
+                                    </div>
+
+                                    <div>
+                                        <label className="block text-[10px] font-black text-gray-500 uppercase mb-1">Address Type</label>
                                         <div className="flex gap-2">
                                             {['home', 'office', 'other'].map(tag => (
-                                                <button key={tag} type="button" onClick={() => setAddrTag(tag)}
-                                                    className={`flex-1 py-2 border rounded-lg text-sm font-bold transition-colors ${addrTag === tag
+                                                <button
+                                                    key={tag}
+                                                    type="button"
+                                                    onClick={() => setAddrTag(tag)}
+                                                    className={`flex-1 py-2 border rounded-xl text-sm font-bold capitalize transition-colors ${addrTag === tag
                                                         ? 'bg-black text-white border-black dark:bg-white dark:text-black dark:border-white'
-                                                        : 'text-gray-500 border-gray-200 dark:border-slate-700 dark:text-gray-400'}`}>
+                                                        : 'text-gray-500 border-gray-200 dark:border-slate-700 dark:text-gray-400'}`}
+                                                >
                                                     {tag}
                                                 </button>
                                             ))}
                                         </div>
                                     </div>
-                                    <div>
-                                        <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Address</label>
-                                        <textarea rows="3" value={addrText} onChange={e => setAddrText(e.target.value)}
-                                            className="w-full bg-white dark:bg-slate-800 dark:text-white border border-gray-200 dark:border-slate-700 rounded-lg px-4 py-3 font-medium focus:outline-none focus:border-black dark:focus:border-white transition-colors resize-none"
-                                            placeholder="House No, Street, Area, City..." />
-                                    </div>
-                                    <button onClick={handleSaveAddress} className="w-full bg-black dark:bg-white text-white dark:text-black py-3 rounded-xl font-bold hover:bg-gray-800 dark:hover:bg-gray-200 transition-colors shadow-lg">
+
+                                    <button
+                                        onClick={handleSaveAddress}
+                                        className="w-full bg-black dark:bg-white text-white dark:text-black py-3 rounded-xl font-bold hover:bg-gray-800 dark:hover:bg-gray-200 transition-colors shadow-lg"
+                                    >
                                         Save Address
                                     </button>
                                 </div>
@@ -714,6 +904,22 @@ export default function CheckoutModal({ open, onClose, onPay }) {
                                  schedule: deliverySchedule,
                                  gst: hasGst ? gstData : null,
                                  address: selectedAddr2?.address_text || selectedAddr2?.text || '',
+                                            addressTag: selectedAddr2?.tag || addrTag || 'other',
+                                             addressLat: selectedAddressLat != null ? Number(selectedAddressLat) : null,
+                                             addressLng: selectedAddressLng != null ? Number(selectedAddressLng) : null,
+                                            addressArea: selectedAddr2?.area || '',
+                                            addressCity: selectedAddr2?.city || '',
+                                            addressState: selectedAddr2?.state || '',
+                                            addressPincode: selectedAddr2?.zip || selectedAddr2?.pincode || '',
+                                            addressLandmark: selectedAddr2?.landmark || '',
+                                            vehicle: selectedVehicleCategory ? {
+                                                type: selectedVehicleCategory.type,
+                                                name: selectedVehicleCategory.name,
+                                                tier: selectedVehicleCategory.tier,
+                                                option_id: selectedVehicleOption?.id || null,
+                                                option_name: selectedVehicleOption?.name || null,
+                                                option_desc: selectedVehicleOption?.desc || null,
+                                            } : null,
                                  delivery_fee: deliveryFee,
                              });
                         }} className="w-full bg-qc-yellow text-black py-4 rounded-xl font-bold hover:bg-qc-primary transition-all shadow-lg text-lg flex items-center justify-center gap-2">

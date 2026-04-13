@@ -4,12 +4,8 @@
  * OTP Service
  * ─────────────────────────────────────────────────────────────
  * Currently: MOCK mode — OTP is always 1234 for testing.
- * Future   : Enable MSG91 by setting MSG91_AUTH_KEY in .env
- *            and calling msg91Service.sendOtp() instead.
- *
- * NOTE: otp_verifications has no unique constraint on phone_number
- *       in the base schema. Run migration.sql to add it.
- *       As a safe fallback, we DELETE old records before inserting.
+ * Table aligned with UNIFIED_SCHEMA.sql:
+ *   otp_verifications(phone_number, otp, is_verified, attempts, created_at, expires_at, verified_at)
  * ─────────────────────────────────────────────────────────────
  */
 
@@ -25,9 +21,9 @@ async function generateOtp(phone) {
   // Delete existing OTPs for this phone (safe whether or not unique constraint exists)
   await pool.query(`DELETE FROM otp_verifications WHERE phone_number = $1`, [phone]);
 
-  // Insert fresh OTP record
+  // Insert fresh OTP record (aligned column: otp)
   await pool.query(
-    `INSERT INTO otp_verifications (phone_number, otp_code, is_verified, created_at, expires_at)
+    `INSERT INTO otp_verifications (phone_number, otp, is_verified, created_at, expires_at)
      VALUES ($1, $2, false, NOW(), $3)`,
     [phone, otp, expiresAt]
   );
@@ -60,14 +56,14 @@ async function verifyOtp(phone, otpInput) {
   if (new Date() > new Date(record.expires_at))
     return { valid: false, reason: 'OTP expired. Please request a new one.' };
 
-  if (record.otp_code !== String(otpInput))
+  if (record.otp !== String(otpInput))
     return { valid: false, reason: 'Invalid OTP.' };
 
   // Mark verified
   await pool.query(
-    `UPDATE otp_verifications
-     SET is_verified = true, verified_at = NOW()
-     WHERE phone_number = $1 AND otp_code = $2`,
+     `UPDATE otp_verifications
+      SET is_verified = true, verified_at = NOW()
+     WHERE phone_number = $1 AND otp = $2`,
     [phone, String(otpInput)]
   );
 

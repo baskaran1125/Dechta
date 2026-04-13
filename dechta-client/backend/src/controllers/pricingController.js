@@ -78,7 +78,7 @@ const getDeliveryCharge = asyncHandler(async (req, res) => {
   // ── Fetch pricing from DB ────────────────────────────────────
   const { rows } = await pool.query(
     `SELECT base_fare, rate_per_km, min_km, display_name
-     FROM public.vehicle_pricing
+     FROM vehicle_pricing
      WHERE vehicle_type = $1 AND is_active = true
      LIMIT 1`,
     [vehicle_type.toLowerCase()]
@@ -116,7 +116,7 @@ const getDeliveryCharge = asyncHandler(async (req, res) => {
 const getVehiclePricing = asyncHandler(async (req, res) => {
   const { rows } = await pool.query(
     `SELECT vehicle_type, display_name, base_fare, rate_per_km, min_km
-     FROM public.vehicle_pricing
+     FROM vehicle_pricing
      WHERE is_active = true
      ORDER BY base_fare ASC`
   );

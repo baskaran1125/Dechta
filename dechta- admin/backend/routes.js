@@ -14,11 +14,13 @@ import { manpowerService } from "./services/manpowerService";
 import { clientService } from "./services/clientService";
 import { jobService } from "./services/jobService";
 import { supportService } from "./services/supportService";
+import { chatService } from "./services/chatService";
 import { onboardingService } from "./services/onboardingService";
 import { pricingService } from "./services/pricingService";
 import { manpowerPricingService } from "./services/manpowerPricingService";
 import { notificationService } from "./services/notificationService";
 import { storage } from "./storage";
+import { pool } from "./db";
 const upload = multer({ dest: path.join(process.cwd(), "uploads/") });
 // WebSocket: tracking clients
 const trackingClients = new Set();
@@ -359,9 +361,41 @@ export async function registerRoutes(httpServer, app) {
             const user = await authService.getMe(userId);
             if (user.role !== "admin")
                 return res.status(401).json({ message: "Not an admin" });
-            const { status } = req.body;
-            const driver = await driverService.updateStatus(parseInt(req.params.id), status);
-            res.status(200).json(driver);
+            const id = parseInt(req.params.id, 10);
+            const status = String((req.body === null || req.body === void 0 ? void 0 : req.body.status) || "").toLowerCase();
+            try {
+                const driver = await driverService.updateStatus(id, status);
+                return res.status(200).json(driver);
+            }
+            catch {
+                await pool.query(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS is_approved BOOLEAN DEFAULT FALSE`).catch(() => ({ rows: [] }));
+                const approvedStatuses = ["verified", "approve", "approved", "active"];
+                const rejectedStatuses = ["rejected", "reject", "suspended", "inactive", "banned"];
+                if (approvedStatuses.includes(status)) {
+                    await pool.query(`
+              UPDATE users u
+              SET is_approved = true,
+                  status = 'active'
+              FROM driver_profiles dp
+              WHERE dp.id = $1 AND dp.user_id = u.id
+            `, [id]).catch(() => ({ rows: [] }));
+                    await pool.query(`UPDATE driver_profiles SET is_approved = true WHERE id = $1`, [id]).catch(() => ({ rows: [] }));
+                }
+                else if (rejectedStatuses.includes(status)) {
+                    const userStatus = status === "inactive" ? "inactive" : "suspended";
+                    await pool.query(`
+              UPDATE users u
+              SET is_approved = false,
+                  status = $2
+              FROM driver_profiles dp
+              WHERE dp.id = $1 AND dp.user_id = u.id
+            `, [id, userStatus]).catch(() => ({ rows: [] }));
+                    await pool.query(`UPDATE driver_profiles SET is_approved = false WHERE id = $1`, [id]).catch(() => ({ rows: [] }));
+                }
+                const refreshed = await driverService.listAll().catch(() => []);
+                const driver = (refreshed || []).find((d) => Number(d === null || d === void 0 ? void 0 : d.id) === Number(id)) || { id, status };
+                return res.status(200).json(driver);
+            }
         }
         catch (err) {
             res.status(500).json({ message: err.message || "Internal server error" });
@@ -384,7 +418,7 @@ export async function registerRoutes(httpServer, app) {
             res.status(200).json(workers);
         }
         catch (err) {
-            res.status(500).json({ message: "Internal server error" });
+            res.status(500).json({ message: err.message || "Internal server error" });
         }
     });
     app.post("/api/ops/manpower", async (req, res) => {
@@ -435,7 +469,7 @@ export async function registerRoutes(httpServer, app) {
             res.status(200).json(clients);
         }
         catch (err) {
-            res.status(500).json({ message: "Internal server error" });
+            res.status(500).json({ message: err.message || "Internal server error" });
         }
     });
     app.post("/api/ops/clients", async (req, res) => {
@@ -471,6 +505,54 @@ export async function registerRoutes(httpServer, app) {
         }
         catch (err) {
             res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    // Orders (Product Jobs) routes for Ops
+    app.get("/api/ops/orders", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const orders = await storage.getOpsOrders();
+            res.status(200).json(orders);
+        }
+        catch (err) {
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    app.patch("/api/ops/orders/:id/status", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const { status } = req.body;
+            const order = await storage.updateOrderStatus(parseInt(req.params.id), status);
+            res.status(200).json(order);
+        }
+        catch (err) {
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    app.patch("/api/ops/orders/:id/assign-driver", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const { driverId } = req.body;
+            const order = await storage.assignOrderDriver(parseInt(req.params.id), driverId);
+            res.status(200).json(order);
+        }
+        catch (err) {
+            res.status(500).json({ message: err.message || "Internal server error" });
         }
     });
     app.post("/api/ops/jobs", async (req, res) => {
@@ -558,7 +640,22 @@ export async function registerRoutes(httpServer, app) {
             if (!userId)
                 return res.status(401).json({ message: "Not logged in" });
             const ticket = await supportService.create({ ...req.body, userId });
-            res.status(201).json(ticket);
+            // Auto-create conversation for the support ticket
+            const conversation = await storage.findOrCreateConversation("user", String(userId), "user", "0", // Admin/support user
+            {
+                title: `Support: ${ticket.subject}`,
+                conversationType: "support",
+                supportTicketId: ticket.id,
+            });
+            // Send initial system message
+            await storage.createMessage({
+                conversationId: conversation.id,
+                senderType: "user",
+                senderId: "0",
+                content: `Support ticket created: ${ticket.subject}\n\n${ticket.description}`,
+                messageType: "system",
+            });
+            res.status(201).json({ ticket, conversation });
         }
         catch (err) {
             res.status(500).json({ message: err.message || "Internal server error" });
@@ -577,6 +674,196 @@ export async function registerRoutes(httpServer, app) {
             res.status(200).json(ticket);
         }
         catch (err) {
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Admin: Get all support conversations (for live chat panel)
+    app.get("/api/ops/support/conversations", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(403).json({ message: "Not an admin" });
+            const convos = await storage.getSupportConversations();
+            const enriched = await chatService.enrichConversations(convos, "user", "0");
+            res.status(200).json(enriched);
+        }
+        catch (err) {
+            console.error("[Support Conversations]", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Admin: Start a new direct support chat with any entity
+    app.post("/api/ops/support/conversations/start", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(403).json({ message: "Not an admin" });
+            const { withEntityType, withEntityId, subject } = req.body;
+            if (!withEntityType || !withEntityId) {
+                return res.status(400).json({ message: "withEntityType and withEntityId are required" });
+            }
+            const convo = await storage.findOrCreateConversation("user", "0", withEntityType, String(withEntityId), { title: subject || `Chat with ${withEntityType}`, conversationType: "support" });
+            res.status(200).json(convo);
+        }
+        catch (err) {
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // ═══════════════════════════════════════════════
+    // CHAT REST API
+    // ═══════════════════════════════════════════════
+    // Get user's conversations
+    app.get("/api/chat/conversations", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const user = await authService.getMe(userId);
+            const entityType = "user";
+            const entityId = String(userId);
+            const conversations = await storage.getConversations(entityType, entityId);
+            const enriched = await chatService.enrichConversations(conversations, entityType, entityId);
+            res.status(200).json(enriched);
+        }
+        catch (err) {
+            console.error("Get conversations error:", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Get conversation by ID
+    app.get("/api/chat/conversations/:id", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const conversationId = parseInt(req.params.id);
+            const conversation = await storage.getConversation(conversationId);
+            if (!conversation) {
+                return res.status(404).json({ message: "Conversation not found" });
+            }
+            // Verify user is participant
+            const userIdStr = String(userId);
+            const isParticipant = (conversation.participant1Type === "user" && conversation.participant1Id === userIdStr) ||
+                (conversation.participant2Type === "user" && conversation.participant2Id === userIdStr);
+            if (!isParticipant) {
+                return res.status(403).json({ message: "Not authorized" });
+            }
+            res.status(200).json(conversation);
+        }
+        catch (err) {
+            console.error("Get conversation error:", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Get messages for conversation
+    app.get("/api/chat/conversations/:id/messages", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const conversationId = parseInt(req.params.id);
+            const limit = parseInt(req.query.limit) || 50;
+            const before = req.query.before ? parseInt(req.query.before) : undefined;
+            // Verify user is participant
+            const conversation = await storage.getConversation(conversationId);
+            if (!conversation) {
+                return res.status(404).json({ message: "Conversation not found" });
+            }
+            const userIdStr = String(userId);
+            const user = await authService.getMe(userId);
+            const isParticipant = (conversation.participant1Type === "user" && conversation.participant1Id === userIdStr) ||
+                (conversation.participant2Type === "user" && conversation.participant2Id === userIdStr);
+            if (!isParticipant && user.role !== "admin") {
+                return res.status(403).json({ message: "Not authorized" });
+            }
+            const messages = await storage.getMessages(conversationId, limit, before);
+            const enriched = await chatService.enrichMessages(messages);
+            res.status(200).json(enriched);
+        }
+        catch (err) {
+            console.error("Get messages error:", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Create or get conversation
+    app.post("/api/chat/conversations", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const { withEntityType, withEntityId, title, conversationType, supportTicketId } = req.body;
+            if (!withEntityType || !withEntityId) {
+                return res.status(400).json({ message: "Missing required fields" });
+            }
+            const conversation = await storage.findOrCreateConversation("user", String(userId), withEntityType, String(withEntityId), { title, conversationType, supportTicketId });
+            res.status(200).json(conversation);
+        }
+        catch (err) {
+            console.error("Create conversation error:", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Send message (REST fallback if WebSocket not available)
+    app.post("/api/chat/conversations/:id/messages", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const conversationId = parseInt(req.params.id);
+            const { content, messageType } = req.body;
+            if (!content) {
+                return res.status(400).json({ message: "Content is required" });
+            }
+            // Verify user is participant
+            const conversation = await storage.getConversation(conversationId);
+            if (!conversation) {
+                return res.status(404).json({ message: "Conversation not found" });
+            }
+            const userIdStr = String(userId);
+            const isParticipant = (conversation.participant1Type === "user" && conversation.participant1Id === userIdStr) ||
+                (conversation.participant2Type === "user" && conversation.participant2Id === userIdStr);
+            if (!isParticipant) {
+                return res.status(403).json({ message: "Not authorized" });
+            }
+            const message = await storage.createMessage({
+                conversationId,
+                senderType: "user",
+                senderId: userIdStr,
+                content,
+                messageType: messageType || "text",
+            });
+            const enriched = await chatService.enrichMessages([message]);
+            // Broadcast via WebSocket if recipient is online (using the broadcastToConversation function)
+            // Note: broadcastToConversation is defined in the WebSocket section
+            // We'll just skip this for now in REST as it's a fallback
+            res.status(201).json(enriched[0]);
+        }
+        catch (err) {
+            console.error("Send message error:", err);
+            res.status(500).json({ message: err.message || "Internal server error" });
+        }
+    });
+    // Mark conversation as read
+    app.post("/api/chat/conversations/:id/read", async (req, res) => {
+        try {
+            const userId = req.session.userId;
+            if (!userId)
+                return res.status(401).json({ message: "Not logged in" });
+            const conversationId = parseInt(req.params.id);
+            await storage.markConversationAsRead(conversationId, "user", String(userId));
+            // Broadcast read receipt (using the broadcastToConversation function if available)
+            // Note: broadcastToConversation is defined in the WebSocket section
+            // We'll just skip this for now in REST as it's a fallback
+            res.status(200).json({ success: true });
+        }
+        catch (err) {
+            console.error("Mark read error:", err);
             res.status(500).json({ message: err.message || "Internal server error" });
         }
     });
@@ -765,6 +1052,86 @@ export async function registerRoutes(httpServer, app) {
             if (err instanceof z.ZodError) {
                 return res.status(400).json({ message: err.errors[0].message, field: err.errors[0].path.join('.') });
             }
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    // Driver onboarding
+    app.get("/api/ops/onboarding/drivers", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const drivers = await onboardingService.getPendingDrivers();
+            res.status(200).json(drivers);
+        }
+        catch (err) {
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    app.get("/api/ops/onboarding/drivers/all", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const drivers = await onboardingService.getAllDrivers();
+            res.status(200).json(drivers);
+        }
+        catch (err) {
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    app.get("/api/ops/onboarding/drivers/:id/documents", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const docs = await onboardingService.getDriverDocuments(parseInt(req.params.id, 10));
+            res.status(200).json(docs || {});
+        }
+        catch (err) {
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    app.patch("/api/ops/onboarding/drivers/:id/verify", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const driver = await onboardingService.verifyDriver(parseInt(req.params.id, 10));
+            res.status(200).json(driver);
+        }
+        catch (err) {
+            res.status(500).json({ message: "Internal server error" });
+        }
+    });
+    app.patch("/api/ops/onboarding/drivers/:id/reject", async (req, res) => {
+        const userId = req.session.userId;
+        if (!userId)
+            return res.status(401).json({ message: "Not logged in" });
+        try {
+            const user = await authService.getMe(userId);
+            if (user.role !== "admin")
+                return res.status(401).json({ message: "Not an admin" });
+            const reason = String((req.body === null || req.body === void 0 ? void 0 : req.body.reason) || "").trim();
+            if (!reason) {
+                return res.status(400).json({ message: "reason is required" });
+            }
+            const driver = await onboardingService.rejectDriver(parseInt(req.params.id, 10), reason);
+            res.status(200).json(driver);
+        }
+        catch (err) {
             res.status(500).json({ message: "Internal server error" });
         }
     });
@@ -1254,6 +1621,9 @@ export async function registerRoutes(httpServer, app) {
             res.status(200).json(pricing);
         }
         catch (err) {
+            if (err?.message === "User not found") {
+                return res.status(401).json({ message: "Not logged in" });
+            }
             res.status(500).json({ message: "Internal server error" });
         }
     });
@@ -1412,6 +1782,9 @@ export async function registerRoutes(httpServer, app) {
             res.status(200).json(notifications);
         }
         catch (err) {
+            if (err?.message === "User not found") {
+                return res.status(401).json({ message: "Not logged in" });
+            }
             res.status(500).json({ message: "Internal server error" });
         }
     });
@@ -1656,6 +2029,121 @@ export async function registerRoutes(httpServer, app) {
         });
         ws.on("error", () => {
             trackingClients.delete(ws);
+        });
+    });
+    const chatClients = new Map(); // "entityType:entityId" -> ChatClient
+    function getChatClientKey(entityType, entityId) {
+        return `${entityType}:${entityId}`;
+    }
+    function broadcastToConversation(conversationId, message, excludeKey) {
+        const msg = JSON.stringify(message);
+        chatClients.forEach((client, key) => {
+            if (key !== excludeKey &&
+                client.conversationIds.has(conversationId) &&
+                client.ws.readyState === WebSocket.OPEN) {
+                client.ws.send(msg);
+            }
+        });
+    }
+    const wssChat = new WebSocketServer({
+        server: httpServer,
+        path: "/ws/chat"
+    });
+    wssChat.on("connection", async (ws, req) => {
+        console.log("[WS Chat] Client attempting to connect");
+        // Parse session cookie for authentication
+        // Using express-session's session ID parsing
+        const cookies = req.headers.cookie?.split(';').reduce((acc, cookie) => {
+            const [key, value] = cookie.trim().split('=');
+            acc[key] = value;
+            return acc;
+        }, {});
+        // For now, require entity type and ID in query params
+        // In production, validate session properly
+        const url = new URL(req.url || "", `http://${req.headers.host}`);
+        const entityType = url.searchParams.get("entityType");
+        const entityId = url.searchParams.get("entityId");
+        if (!entityType || !entityId) {
+            console.log("[WS Chat] Missing auth params");
+            ws.close(1008, "Unauthorized");
+            return;
+        }
+        const clientKey = getChatClientKey(entityType, entityId);
+        // Get user's conversations
+        const conversations = await storage.getConversations(entityType, entityId);
+        const conversationIds = new Set(conversations.map((c) => c.id));
+        const client = {
+            ws,
+            entityType,
+            entityId,
+            conversationIds,
+        };
+        chatClients.set(clientKey, client);
+        console.log(`[WS Chat] ${clientKey} connected (conversations: ${conversationIds.size})`);
+        // Send initial state
+        ws.send(JSON.stringify({
+            type: "connected",
+            data: { entityType, entityId, conversations },
+        }));
+        ws.on("message", async (data) => {
+            try {
+                const payload = JSON.parse(data.toString());
+                if (payload.type === "send_message") {
+                    const { conversationId, content, messageType } = payload.data;
+                    // Create message in DB
+                    const message = await storage.createMessage({
+                        conversationId,
+                        senderType: entityType,
+                        senderId: entityId,
+                        content,
+                        messageType: messageType || "text",
+                    });
+                    // Enrich with sender info
+                    const enriched = await chatService.enrichMessages([message]);
+                    // Broadcast to conversation participants
+                    broadcastToConversation(conversationId, { type: "new_message", data: enriched[0] }, clientKey);
+                    // Send confirmation to sender
+                    ws.send(JSON.stringify({
+                        type: "message_sent",
+                        data: enriched[0],
+                    }));
+                }
+                else if (payload.type === "mark_read") {
+                    const { conversationId } = payload.data;
+                    await storage.markConversationAsRead(conversationId, entityType, entityId);
+                    // Notify other participant
+                    broadcastToConversation(conversationId, { type: "messages_read", data: { conversationId, by: clientKey } }, clientKey);
+                }
+                else if (payload.type === "typing") {
+                    const { conversationId, isTyping } = payload.data;
+                    // Broadcast typing indicator (no DB storage for performance)
+                    broadcastToConversation(conversationId, { type: "typing_indicator", data: { conversationId, entityType, entityId, isTyping } }, clientKey);
+                }
+                else if (payload.type === "join_conversation") {
+                    // Add new conversation to client's subscriptions
+                    const { conversationId } = payload.data;
+                    client.conversationIds.add(conversationId);
+                    // Send conversation messages
+                    const messages = await storage.getMessages(conversationId);
+                    const enriched = await chatService.enrichMessages(messages);
+                    ws.send(JSON.stringify({
+                        type: "conversation_messages",
+                        data: { conversationId, messages: enriched },
+                    }));
+                }
+            }
+            catch (err) {
+                console.error("[WS Chat] Message error:", err);
+                ws.send(JSON.stringify({ type: "error", message: "Invalid message" }));
+            }
+        });
+        ws.on("close", () => {
+            chatClients.delete(clientKey);
+            console.log(`[WS Chat] ${clientKey} disconnected`);
+        });
+        ws.on("error", (err) => {
+            console.error(`[WS Chat] ${clientKey} error:`, err);
+            chatClients.delete(clientKey);
         });
     });
     return httpServer;

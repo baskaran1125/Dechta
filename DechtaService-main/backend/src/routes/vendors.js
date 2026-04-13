@@ -2,6 +2,7 @@
 'use strict';
 
 const {
+  ensureVendorCompatibilitySchema,
   vendorSendOtp, vendorVerifyOtp, vendorRegister,
   getVendorProfile, updateVendorProfile,
   getVendorDashboard,
@@ -41,6 +42,7 @@ async function authenticateVendor(request, reply) {
 }
 
 async function vendorRoutes(fastify, options) {
+  await ensureVendorCompatibilitySchema();
 
   // ── Public auth routes (no auth required) ─────────────────
   fastify.post('/auth/send-otp', {

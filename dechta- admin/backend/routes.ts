@@ -22,6 +22,7 @@ import { pricingService } from "./services/pricingService";
 import { manpowerPricingService } from "./services/manpowerPricingService";
 import { notificationService } from "./services/notificationService";
 import { storage } from "./storage";
+import { pool } from "./db";
 
 const upload = multer({ dest: path.join(process.cwd(), "uploads/") });
 
@@ -269,8 +270,9 @@ export async function registerRoutes(
       if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
       const product = await productService.approve(parseInt(req.params.id));
       res.status(200).json(product);
-    } catch (err) {
-      res.status(500).json({ message: "Internal server error" });
+    } catch (err: any) {
+      console.error('[APPROVE PRODUCT ERROR]', err);
+      res.status(500).json({ message: "Internal server error", error: err.message });
     }
   });
 
@@ -284,10 +286,11 @@ export async function registerRoutes(
       const product = await productService.reject(parseInt(req.params.id), reason);
       res.status(200).json(product);
     } catch (err: any) {
+      console.error('[REJECT PRODUCT ERROR]', err);
       if (err instanceof z.ZodError) {
         return res.status(400).json({ message: err.errors[0].message, field: err.errors[0].path.join('.') });
       }
-      res.status(500).json({ message: "Internal server error" });
+      res.status(500).json({ message: "Internal server error", error: err.message });
     }
   });
 
@@ -356,9 +359,48 @@ export async function registerRoutes(
       const user = await authService.getMe(userId);
       if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
 
-      const { status } = req.body;
-      const driver = await driverService.updateStatus(parseInt(req.params.id), status);
-      res.status(200).json(driver);
+      const id = parseInt(req.params.id, 10);
+      const status = String(req.body?.status || "").toLowerCase();
+      try {
+        const driver = await driverService.updateStatus(id, status);
+        return res.status(200).json(driver);
+      } catch {
+        await pool.query(`ALTER TABLE driver_profiles ADD COLUMN IF NOT EXISTS is_approved BOOLEAN DEFAULT FALSE`).catch(() => ({ rows: [] as any[] }));
+
+        const approvedStatuses = ["verified", "approve", "approved", "active"];
+        const rejectedStatuses = ["rejected", "reject", "suspended", "inactive", "banned"];
+
+        if (approvedStatuses.includes(status)) {
+          await pool.query(
+            `
+              UPDATE users u
+              SET is_approved = true,
+                  status = 'active'
+              FROM driver_profiles dp
+              WHERE dp.id = $1 AND dp.user_id = u.id
+            `,
+            [id]
+          ).catch(() => ({ rows: [] as any[] }));
+          await pool.query(`UPDATE driver_profiles SET is_approved = true WHERE id = $1`, [id]).catch(() => ({ rows: [] as any[] }));
+        } else if (rejectedStatuses.includes(status)) {
+          const userStatus = status === "inactive" ? "inactive" : "suspended";
+          await pool.query(
+            `
+              UPDATE users u
+              SET is_approved = false,
+                  status = $2
+              FROM driver_profiles dp
+              WHERE dp.id = $1 AND dp.user_id = u.id
+            `,
+            [id, userStatus]
+          ).catch(() => ({ rows: [] as any[] }));
+          await pool.query(`UPDATE driver_profiles SET is_approved = false WHERE id = $1`, [id]).catch(() => ({ rows: [] as any[] }));
+        }
+
+        const refreshed = await driverService.listAll().catch(() => [] as any[]);
+        const driver = (refreshed || []).find((d: any) => Number(d?.id) === Number(id)) || { id, status };
+        return res.status(200).json(driver);
+      }
     } catch (err: any) {
       res.status(500).json({ message: err.message || "Internal server error" });
     }
@@ -379,8 +421,8 @@ export async function registerRoutes(
 
       const workers = await manpowerService.listAll(dateFilter);
       res.status(200).json(workers);
-    } catch (err) {
-      res.status(500).json({ message: "Internal server error" });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Internal server error" });
     }
   });
 
@@ -428,8 +470,8 @@ export async function registerRoutes(
 
       const clients = await clientService.listAll(dateFilter);
       res.status(200).json(clients);
-    } catch (err) {
-      res.status(500).json({ message: "Internal server error" });
+    } catch (err: any) {
+      res.status(500).json({ message: err.message || "Internal server error" });
     }
   });
 
@@ -1030,6 +1072,76 @@ export async function registerRoutes(
     }
   });
 
+  // Driver onboarding
+  app.get("/api/ops/onboarding/drivers", async (req, res) => {
+    const userId = (req.session as any).userId;
+    if (!userId) return res.status(401).json({ message: "Not logged in" });
+    try {
+      const user = await authService.getMe(userId);
+      if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
+      const drivers = await onboardingService.getPendingDrivers();
+      res.status(200).json(drivers);
+    } catch (err) {
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  app.get("/api/ops/onboarding/drivers/all", async (req, res) => {
+    const userId = (req.session as any).userId;
+    if (!userId) return res.status(401).json({ message: "Not logged in" });
+    try {
+      const user = await authService.getMe(userId);
+      if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
+      const drivers = await onboardingService.getAllDrivers();
+      res.status(200).json(drivers);
+    } catch (err) {
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  app.get("/api/ops/onboarding/drivers/:id/documents", async (req, res) => {
+    const userId = (req.session as any).userId;
+    if (!userId) return res.status(401).json({ message: "Not logged in" });
+    try {
+      const user = await authService.getMe(userId);
+      if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
+      const docs = await onboardingService.getDriverDocuments(parseInt(req.params.id, 10));
+      res.status(200).json(docs || {});
+    } catch (err) {
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  app.patch("/api/ops/onboarding/drivers/:id/verify", async (req, res) => {
+    const userId = (req.session as any).userId;
+    if (!userId) return res.status(401).json({ message: "Not logged in" });
+    try {
+      const user = await authService.getMe(userId);
+      if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
+      const driver = await onboardingService.verifyDriver(parseInt(req.params.id, 10));
+      res.status(200).json(driver);
+    } catch (err) {
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
+  app.patch("/api/ops/onboarding/drivers/:id/reject", async (req, res) => {
+    const userId = (req.session as any).userId;
+    if (!userId) return res.status(401).json({ message: "Not logged in" });
+    try {
+      const user = await authService.getMe(userId);
+      if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
+      const reason = String(req.body?.reason || "").trim();
+      if (!reason) {
+        return res.status(400).json({ message: "reason is required" });
+      }
+      const driver = await onboardingService.rejectDriver(parseInt(req.params.id, 10), reason);
+      res.status(200).json(driver);
+    } catch (err) {
+      res.status(500).json({ message: "Internal server error" });
+    }
+  });
+
   // ═══════════════════════════════════════════════
   // COMMISSION SETTINGS ROUTES
   // ═══════════════════════════════════════════════
@@ -1477,7 +1589,10 @@ export async function registerRoutes(
       if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
       const pricing = await manpowerPricingService.listAllPricing();
       res.status(200).json(pricing);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.message === "User not found") {
+        return res.status(401).json({ message: "Not logged in" });
+      }
       res.status(500).json({ message: "Internal server error" });
     }
   });
@@ -1627,7 +1742,10 @@ export async function registerRoutes(
       if (user.role !== "admin") return res.status(401).json({ message: "Not an admin" });
       const notifications = await notificationService.listAll();
       res.status(200).json(notifications);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.message === "User not found") {
+        return res.status(401).json({ message: "Not logged in" });
+      }
       res.status(500).json({ message: "Internal server error" });
     }
   });

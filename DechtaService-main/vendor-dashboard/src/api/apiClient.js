@@ -1,6 +1,10 @@
 import axios from 'axios';
 
 const resolveVendorApiBase = () => {
+  if (import.meta.env.DEV) {
+    return '/api';
+  }
+
   const raw = import.meta.env.VITE_VENDOR_API_URL || import.meta.env.VITE_API_URL || '';
   return raw ? `${raw.replace(/\/+$/, '')}/api` : '/api';
 };

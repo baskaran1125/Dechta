@@ -22,6 +22,27 @@ export default function TrackingPage({ locations: initialLocations, locationsLoa
     const [liveLocations, setLiveLocations] = useState<LocationUpdate[]>([]);
     const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
 
+    const resolveTrackingWsUrl = () => {
+        const configuredApiUrl = String(import.meta.env.VITE_API_URL || "").trim();
+        if (configuredApiUrl) {
+            const wsBase = configuredApiUrl
+                .replace(/^https:/i, "wss:")
+                .replace(/^http:/i, "ws:")
+                .replace(/\/+$/, "");
+            return `${wsBase}/ws/tracking`;
+        }
+
+        // In local dev, backend runs on 5002 (see frontend Vite proxy + backend .env PORT).
+        if (import.meta.env.DEV) {
+            const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+            // Route WS through the Vite dev server proxy to avoid direct framing/protocol mismatches.
+            return `${protocol}//${window.location.host}/ws/tracking`;
+        }
+
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        return `${protocol}//${window.location.host}/ws/tracking`;
+    };
+
     // Use live locations if available, fallback to initial (REST) locations
     const locations = liveLocations.length > 0 ? liveLocations : (initialLocations || []);
 
@@ -29,8 +50,7 @@ export default function TrackingPage({ locations: initialLocations, locationsLoa
     const connectWs = useCallback(() => {
         if (wsRef.current?.readyState === WebSocket.OPEN) return;
 
-        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const wsUrl = `${protocol}//${window.location.hostname}:5000/ws/tracking`;
+        const wsUrl = resolveTrackingWsUrl();
         const ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {

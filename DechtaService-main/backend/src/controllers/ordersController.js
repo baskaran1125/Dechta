@@ -4,6 +4,30 @@ const { generateDeliveryOtp } = require('../services/otpService');
 const { uploadFile } = require('../services/uploadService');
 const { notifyOrderUpdate, broadcastNewOrderToOnlineDrivers } = require('../services/socketService');
 
+function normalizeOrderStatus(status) {
+  const key = String(status || '').trim().toLowerCase();
+  if (!key) return 'pending';
+
+  if (['pending', 'placed'].includes(key)) return 'pending';
+  if (['confirmed', 'processing', 'packed'].includes(key)) return 'confirmed';
+  if (['assigned', 'accepted'].includes(key)) return 'assigned';
+  if (['picked_up', 'arrived_pickup', 'out for delivery', 'arrived_dropoff', 'shipped', 'dispatched'].includes(key)) return 'in_transit';
+  if (['delivered', 'completed'].includes(key)) return 'delivered';
+  if (['cancelled', 'canceled', 'missed', 'returned'].includes(key)) return 'cancelled';
+  return key;
+}
+
+async function tableExists(tableName) {
+  const result = await db.query('SELECT to_regclass($1) AS table_name', [`public.${tableName}`]);
+  return !!result.rows[0]?.table_name;
+}
+
+function isSchemaDriftError(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  return msg.includes('relation') && msg.includes('does not exist')
+    || msg.includes('column') && msg.includes('does not exist');
+}
+
 // ──────────────────────────────────────────────────────────────
 // GET /api/orders/available
 // ──────────────────────────────────────────────────────────────
@@ -13,6 +37,14 @@ async function getAvailableOrders(request, reply) {
   try {
     if (!request.driver.is_online) {
       return reply.send({ success: true, data: [], isOnline: false });
+    }
+
+    if (!(await tableExists('orders'))) {
+      return reply.send({ success: true, data: [], isOnline: true });
+    }
+
+    if (!(await tableExists('driver_vehicles'))) {
+      return reply.send({ success: true, data: [], isOnline: true });
     }
 
     const vehicle = await db.selectOne('driver_vehicles', { driver_id: driverId });
@@ -39,9 +71,17 @@ async function getAvailableOrders(request, reply) {
       ]
     );
 
-    return reply.send({ success: true, data: result.rows || [], isOnline: true });
+    const mapped = (result.rows || []).map((o) => ({
+      ...o,
+      normalized_status: normalizeOrderStatus(o.status),
+    }));
+
+    return reply.send({ success: true, data: mapped, isOnline: true });
   } catch (error) {
     request.log.error(error);
+    if (isSchemaDriftError(error)) {
+      return reply.send({ success: true, data: [], isOnline: !!request.driver.is_online });
+    }
     return reply.code(500).send({ success: false, message: 'Failed to fetch orders' });
   }
 }
@@ -55,6 +95,10 @@ async function getActiveTrip(request, reply) {
   const driverId = request.driver.id;
 
   try {
+    if (!(await tableExists('delivery_trips'))) {
+      return reply.send({ success: true, data: null });
+    }
+
     const result = await db.query(
       `SELECT
         dt.*,
@@ -83,9 +127,21 @@ async function getActiveTrip(request, reply) {
       [driverId]
     );
 
-    return reply.send({ success: true, data: result.rows[0] || null });
+    const row = result.rows[0] || null;
+    const mapped = row
+      ? {
+          ...row,
+          normalized_status: normalizeOrderStatus(row.status),
+          normalized_order_status: normalizeOrderStatus(row.order_status || row.status),
+        }
+      : null;
+
+    return reply.send({ success: true, data: mapped });
   } catch (error) {
     request.log.error(error);
+    if (isSchemaDriftError(error)) {
+      return reply.send({ success: true, data: null });
+    }
     return reply.code(500).send({ success: false, message: 'Failed to fetch active trip' });
   }
 }
@@ -167,7 +223,14 @@ async function acceptOrder(request, reply) {
     return reply.send({
       success: true,
       message: 'Order accepted successfully',
-      trip: { ...trip.rows[0], order },
+      trip: {
+        ...trip.rows[0],
+        normalized_status: normalizeOrderStatus(trip.rows[0]?.status),
+        order: {
+          ...order,
+          normalized_status: normalizeOrderStatus(order.status),
+        }
+      },
     });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -383,6 +446,41 @@ async function completeDelivery(request, reply) {
     );
 
     const payoutAmount = trip.payout_amount || trip.delivery_fee || 0;
+
+    if ((await tableExists('driver_wallets')) && (await tableExists('driver_transactions'))) {
+      try {
+        const walletUpsert = await db.query(
+          `INSERT INTO driver_wallets (driver_id, balance, today_earnings, total_trips, last_updated)
+           VALUES ($1, $2, $2, 1, NOW())
+           ON CONFLICT (driver_id)
+           DO UPDATE SET
+             balance = driver_wallets.balance + EXCLUDED.balance,
+             today_earnings = driver_wallets.today_earnings + EXCLUDED.today_earnings,
+             total_trips = driver_wallets.total_trips + 1,
+             last_updated = NOW()
+           RETURNING id, balance`,
+          [driverId, payoutAmount]
+        );
+
+        const wallet = walletUpsert.rows[0];
+        if (wallet?.id) {
+          await db.query(
+            `INSERT INTO driver_transactions (wallet_id, trip_id, type, amount, description, balance_after)
+             VALUES ($1, $2, 'credit', $3, $4, $5)`,
+            [
+              wallet.id,
+              tripId,
+              payoutAmount,
+              `Trip payout for order #${trip.order_id}`,
+              wallet.balance,
+            ]
+          );
+        }
+      } catch (walletErr) {
+        request.log.warn({ err: walletErr }, 'Delivery completed but wallet sync failed');
+      }
+    }
+
     notifyOrderUpdate(driverId, tripId, 'delivered', { payout: payoutAmount });
 
     return reply.send({
@@ -450,6 +548,19 @@ async function getOrderHistory(request, reply) {
   const dbStatus = statusMap[status] || 'delivered';
 
   try {
+    if (!(await tableExists('delivery_trips'))) {
+      return reply.send({
+        success: true,
+        data: [],
+        pagination: {
+          page: parseInt(page, 10),
+          limit: parseInt(limit, 10),
+          total: 0,
+          totalPages: 0,
+        },
+      });
+    }
+
     const countResult = await db.query(
       `SELECT COUNT(*) as count FROM delivery_trips WHERE driver_id = $1 AND status = $2`,
       [driverId, dbStatus]
@@ -470,9 +581,14 @@ async function getOrderHistory(request, reply) {
       [driverId, dbStatus, parseInt(limit, 10), offset]
     );
 
+    const historyRows = (trips.rows || []).map((row) => ({
+      ...row,
+      normalized_status: normalizeOrderStatus(row.status),
+    }));
+
     return reply.send({
       success: true,
-      data: trips.rows || [],
+      data: historyRows,
       pagination: {
         page:       parseInt(page, 10),
         limit:      parseInt(limit, 10),
@@ -482,6 +598,18 @@ async function getOrderHistory(request, reply) {
     });
   } catch (error) {
     request.log.error('getOrderHistory error:', error);
+    if (isSchemaDriftError(error)) {
+      return reply.send({
+        success: true,
+        data: [],
+        pagination: {
+          page: parseInt(page, 10),
+          limit: parseInt(limit, 10),
+          total: 0,
+          totalPages: 0,
+        },
+      });
+    }
     return reply.code(500).send({ success: false, message: 'Failed to fetch history' });
   }
 }
@@ -497,7 +625,8 @@ async function createOrder(request, reply) {
     // FIX: accept both customer_name (route schema) and client_name (legacy)
     customer_name, customer_phone,
     client_name, client_phone,
-    pickup_address, delivery_address, delivery_latitude, delivery_longitude,
+    pickup_address, pickup_latitude, pickup_longitude,
+    delivery_address, delivery_latitude, delivery_longitude,
     delivery_fee, items_total, final_total, items,
     vehicle_type, model_id_requested, weight_capacity_requested,
     body_type_requested, dimensions_requested,
@@ -508,8 +637,17 @@ async function createOrder(request, reply) {
   const resolvedClientPhone = customer_phone || client_phone;
   const resolvedVendorId = request.vendor?.id || vendor_id || null;
   const resolvedVendorShopName = request.vendor?.shop_name || vendor_shop_name || null;
+  const resolvedPickupAddress = pickup_address || request.vendor?.shop_address || null;
+  const resolvedPickupLatitude =
+    pickup_latitude ??
+    request.vendor?.shop_latitude ??
+    null;
+  const resolvedPickupLongitude =
+    pickup_longitude ??
+    request.vendor?.shop_longitude ??
+    null;
 
-  if (!resolvedVendorShopName || !product_name || !pickup_address || !delivery_address) {
+  if (!resolvedVendorShopName || !product_name || !resolvedPickupAddress || !delivery_address) {
     return reply.code(400).send({ success: false, message: 'Missing required order fields' });
   }
 
@@ -524,7 +662,9 @@ async function createOrder(request, reply) {
       product_name,
       customer_name:             resolvedClientName,
       customer_phone:            resolvedClientPhone,
-      pickup_address,
+      pickup_address:            resolvedPickupAddress,
+      pickup_latitude:           resolvedPickupLatitude,
+      pickup_longitude:          resolvedPickupLongitude,
       delivery_address,
       delivery_latitude:         delivery_latitude  || null,
       delivery_longitude:        delivery_longitude || null,

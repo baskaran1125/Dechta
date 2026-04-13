@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { StatsData, CatalogItem, Driver, Manpower, Client, Job, OpsOrder, SupportTicket, PendingProduct, PendingVendor, PendingWorker, Banner, AnalyticsData, LocationUpdate } from "@/types";
+import type { StatsData, CatalogItem, Driver, Manpower, Client, Job, OpsOrder, SupportTicket, PendingProduct, PendingVendor, PendingWorker, PendingDriver, Banner, AnalyticsData, LocationUpdate } from "@/types";
 
 export type DateRangeKey = 'all' | 'today' | '3days' | '1week' | '1month';
 
@@ -21,6 +21,39 @@ function buildUrlWithDateParams(basePath: string, dateRange?: DateRange): string
         params.append('endDate', dateRange.endDate.toISOString());
     }
     return `${basePath}?${params.toString()}`;
+}
+
+async function fetchJson<T>(url: string): Promise<T> {
+    const res = await fetch(url, { credentials: "include" });
+    if (!res.ok) {
+        const text = (await res.text()) || res.statusText;
+        throw new Error(`${res.status}: ${text}`);
+    }
+    return res.json();
+}
+
+function mapDriverToPending(driver: any): PendingDriver {
+    const status = String(driver?.status || '').toLowerCase();
+    const verificationStatusRaw = String(driver?.verificationStatus || driver?.verification_status || '').toLowerCase();
+    const explicitApproved = driver?.isApproved === true || driver?.is_approved === true;
+    const explicitRejected = driver?.isRejected === true || driver?.is_rejected === true;
+    const rejected = explicitRejected || verificationStatusRaw === 'rejected' || status === 'suspended' || status === 'banned';
+    const approved = !rejected && (explicitApproved || verificationStatusRaw === 'verified');
+    return {
+        id: Number(driver?.id || 0),
+        fullName: driver?.name || `Driver #${driver?.id || '?'}`,
+        phone: driver?.phone || '',
+        email: driver?.email || null,
+        licenseNumber: driver?.licenseNumber || driver?.license_number || null,
+        vehicleType: driver?.vehicleType || driver?.vehicle_type || null,
+        vehicleNumber: driver?.vehicleNumber || driver?.vehicle_number || null,
+        location: driver?.location || null,
+        isApproved: approved,
+        isRejected: rejected,
+        verificationStatus: approved ? 'verified' : (rejected ? 'rejected' : 'pending'),
+        rejectionReason: driver?.rejectionReason || driver?.rejection_reason || null,
+        createdAt: driver?.createdAt || driver?.created_at || null,
+    };
 }
 
 export function useOpsData(enabled: boolean, dateRange?: DateRange) {
@@ -94,6 +127,24 @@ export function useOpsData(enabled: boolean, dateRange?: DateRange) {
         enabled,
     });
 
+    const pendingDrivers = useQuery<PendingDriver[]>({
+        queryKey: ["/api/ops/drivers", "pending-onboarding"],
+        enabled,
+        queryFn: async () => {
+            const legacy = await fetchJson<Driver[]>("/api/ops/drivers");
+            return (legacy || []).map(mapDriverToPending).filter((d) => d.verificationStatus === 'pending');
+        },
+    });
+
+    const allDriversOnboarding = useQuery<PendingDriver[]>({
+        queryKey: ["/api/ops/drivers", "all-onboarding"],
+        enabled,
+        queryFn: async () => {
+            const legacy = await fetchJson<Driver[]>("/api/ops/drivers");
+            return (legacy || []).map(mapDriverToPending);
+        },
+    });
+
     const bannersList = useQuery<Banner[]>({
         queryKey: ["/api/ops/banners"],
         enabled,
@@ -139,6 +190,10 @@ export function useOpsData(enabled: boolean, dateRange?: DateRange) {
         pendingWorkersLoading: pendingWorkers.isLoading,
         allWorkers: allWorkers.data,
         allWorkersLoading: allWorkers.isLoading,
+        pendingDrivers: pendingDrivers.data,
+        pendingDriversLoading: pendingDrivers.isLoading,
+        allDriversOnboarding: allDriversOnboarding.data,
+        allDriversOnboardingLoading: allDriversOnboarding.isLoading,
         banners: bannersList.data,
         bannersLoading: bannersList.isLoading,
         analytics: analytics.data,

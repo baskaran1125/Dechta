@@ -8,14 +8,15 @@ const morgan     = require('morgan');
 const compression = require('compression');
 const rateLimit  = require('express-rate-limit');
 
-const authRoutes    = require('./routes/authRoutes');
-const productRoutes = require('./routes/productRoutes');
-const orderRoutes   = require('./routes/orderRoutes');
-const vendorRoutes    = require('./routes/vendorRoutes');
-const locationRoutes  = require('./routes/locationRoutes');
-const pricingRoutes   = require('./routes/pricingRoutes');
-const addressRoutes   = require('./routes/addressRoutes');
-const errorHandler    = require('./middleware/errorHandler');
+const authRoutes       = require('./routes/authRoutes');
+const productRoutes    = require('./routes/productRoutes');
+const orderRoutes      = require('./routes/orderRoutes');
+const vendorAuthRoutes = require('./routes/vendorAuthRoutes');
+const vendorRoutes     = require('./routes/vendorRoutes');
+const locationRoutes   = require('./routes/locationRoutes');
+const pricingRoutes    = require('./routes/pricingRoutes');
+const addressRoutes    = require('./routes/addressRoutes');
+const errorHandler     = require('./middleware/errorHandler');
 
 const app = express();
 
@@ -27,6 +28,7 @@ app.use(compression());
 const allowedOrigins = [
   process.env.CLIENT_URL,
   'http://localhost:5173',
+  'http://localhost:5175',
   'http://localhost:4173',
   'http://localhost:3000',
 ].filter(Boolean);
@@ -59,6 +61,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use('/api/auth',      authLimiter, authRoutes);
 app.use('/api/products',  apiLimiter,  productRoutes);
 app.use('/api/orders',    apiLimiter,  orderRoutes);
+app.use('/api/vendors',   apiLimiter,  vendorAuthRoutes);
 app.use('/api/vendors',   apiLimiter,  vendorRoutes);
 app.use('/api/location',  apiLimiter,  locationRoutes);
 app.use('/api/pricing',   apiLimiter,  pricingRoutes);

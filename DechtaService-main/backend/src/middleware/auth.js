@@ -8,14 +8,34 @@ async function authenticate(request, reply) {
   try {
     await request.jwtVerify();
 
-    const driverId = request.user.driverId;
+    const tokenDriverId = request.user?.driverId ?? request.user?.id ?? null;
+    const tokenUserId = request.user?.userId ?? request.user?.user_id ?? null;
 
-    // Fetch driver profile from DB
-    const driver = await db.selectOne('driver_profiles', { id: driverId });
+    let driver = null;
+
+    // Try resolving by driver profile id when present in token
+    if (tokenDriverId) {
+      driver = await db.selectOne('driver_profiles', { id: tokenDriverId });
+    }
+
+    // Fallback: some tokens only carry user id
+    if (!driver && tokenUserId) {
+      driver = await db.selectOne('driver_profiles', { user_id: tokenUserId });
+    }
 
     if (!driver) {
       return reply.code(401).send({ success: false, message: 'Driver not found' });
     }
+
+    // Unified schema stores approval on users, while legacy schemas may keep it on driver_profiles.
+    // Treat driver as approved if either source says approved, unless user is explicitly rejected.
+    const user = driver.user_id ? await db.selectOne('users', { id: driver.user_id }) : null;
+    const userStatus = String(user?.status || '').toLowerCase();
+    const userVerification = String(user?.verification_status || '').toLowerCase();
+    const userRejected = userStatus === 'suspended' || userStatus === 'banned' || userVerification === 'rejected';
+    const driverApproved = !!driver.is_approved;
+    const userApproved = !!(user?.is_approved) || userVerification === 'verified';
+    driver.is_approved = !userRejected && (driverApproved || userApproved);
 
     // Attach driver to request for downstream use
     request.driver = driver;

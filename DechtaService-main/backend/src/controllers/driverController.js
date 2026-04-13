@@ -3,115 +3,302 @@ const db = require('../config/database');
 const { uploadFile } = require('../services/uploadService');
 const { pushNotification } = require('../services/socketService');
 
+async function tableExists(tableName) {
+  const result = await db.query('SELECT to_regclass($1) AS table_name', [`public.${tableName}`]);
+  return !!result.rows[0]?.table_name;
+}
+
+function isSchemaDriftError(error) {
+  const msg = String(error?.message || '').toLowerCase();
+  return msg.includes('relation') && msg.includes('does not exist')
+    || msg.includes('column') && msg.includes('does not exist');
+}
+
+async function safeOptionalSelectOne(table, where) {
+  try {
+    return await db.selectOne(table, where);
+  } catch (error) {
+    if (isSchemaDriftError(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+async function safeOptionalSelectMany(table, where, options) {
+  try {
+    return await db.selectMany(table, where, options);
+  } catch (error) {
+    if (isSchemaDriftError(error)) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+function splitDocUrl(value) {
+  if (!value) return [null, null];
+  const text = String(value);
+  if (!text) return [null, null];
+  const parts = text.split(',');
+  return [parts[0] || null, parts[1] || null];
+}
+
 // ──────────────────────────────────────────────────────────────
 // GET /api/driver/profile
 // FIX: single JOIN replaces 5 sequential queries; wrapped in try/catch
 // ──────────────────────────────────────────────────────────────
 async function getProfile(request, reply) {
-  const driverId = request.driver.id;
-
   try {
-    const result = await db.query(
-      `SELECT
-         dp.*,
-         ds.total_earnings, ds.total_orders_completed, ds.weekly_orders_completed,
-         ds.weekly_earnings, ds.rating, ds.total_distance_km,
-         dv.vehicle_type, dv.model_id, dv.model_name, dv.weight_capacity,
-         dv.dimensions, dv.body_type, dv.registration_number, dv.is_active AS vehicle_verified,
-         db2.account_holder_name, db2.account_number, db2.ifsc_code, db2.is_verified AS bank_verified,
-         dd.aadhar_url, dd.pan_url, dd.license_url, dd.rc_url, dd.verification_status,
-         dw.balance, dw.outstanding_dues
-       FROM driver_profiles dp
-       LEFT JOIN driver_stats         ds  ON ds.driver_id  = dp.id
-       LEFT JOIN driver_vehicles      dv  ON dv.driver_id  = dp.id
-       LEFT JOIN driver_bank_accounts db2 ON db2.driver_id = dp.id
-       LEFT JOIN driver_documentss    dd  ON dd.driver_id  = dp.id
-       LEFT JOIN driver_wallets       dw  ON dw.driver_id  = dp.id
-       WHERE dp.id = $1`,
-      [driverId]
-    );
+    const driverId = request.driver?.id;
+    if (!driverId) {
+      return reply.code(401).send({ success: false, message: 'Unauthorized' });
+    }
 
-    const row = result.rows[0];
-    if (!row) {
+    const profile = await db.selectOne('driver_profiles', { id: driverId });
+    if (!profile) {
       return reply.code(404).send({ success: false, message: 'Profile not found' });
     }
+
+    const profileUserId = profile.user_id || null;
+    const profileUser = profileUserId ? await safeOptionalSelectOne('users', { id: profileUserId }) : null;
+
+    const hasStats = await tableExists('driver_stats');
+    const hasLegacyVehicles = await tableExists('driver_vehicles');
+    const hasUnifiedVehicles = await tableExists('vehicles');
+    const hasLegacyBank = await tableExists('driver_bank_accounts');
+    const hasUnifiedBank = await tableExists('bank_accounts');
+    const hasLegacyDocs = await tableExists('driver_documentss');
+    const hasUnifiedDocs = await tableExists('user_documents');
+    const hasWallet = await tableExists('driver_wallets');
+
+    const stats = hasStats ? await safeOptionalSelectOne('driver_stats', { driver_id: driverId }) : null;
+
+    let vehicle = null;
+    if (hasLegacyVehicles) {
+      vehicle = await safeOptionalSelectOne('driver_vehicles', { driver_id: driverId });
+    } else if (hasUnifiedVehicles) {
+      vehicle = await safeOptionalSelectOne('vehicles', { driver_id: driverId });
+    }
+
+    let bank = null;
+    if (hasLegacyBank) {
+      bank = await safeOptionalSelectOne('driver_bank_accounts', { driver_id: driverId });
+    } else if (hasUnifiedBank && profileUserId) {
+      bank = await safeOptionalSelectOne('bank_accounts', { user_id: profileUserId });
+    }
+
+    let docs = null;
+    if (hasLegacyDocs) {
+      docs = await safeOptionalSelectOne('driver_documentss', { driver_id: driverId });
+    }
+
+    let docsFromUnified = null;
+    if (!docs && hasUnifiedDocs && profileUserId) {
+      const records = await safeOptionalSelectMany('user_documents', { user_id: profileUserId });
+      const pick = (type) => (records || []).find((r) => r.document_type === type);
+      docsFromUnified = {
+        aadhar: pick('aadhar'),
+        pan: pick('pan'),
+        license: pick('license'),
+        rc: pick('rc'),
+      };
+    }
+
+    const wallet = hasWallet ? await safeOptionalSelectOne('driver_wallets', { driver_id: driverId }) : null;
+    const [aadharFront, aadharBack] = splitDocUrl(docs?.aadhar_url);
+    const [panFront, panBack] = splitDocUrl(docs?.pan_url);
+    const [licenseFront, licenseBack] = splitDocUrl(docs?.license_url);
+    const [rcFront, rcBack] = splitDocUrl(docs?.rc_url);
+    const verificationStatus =
+      docs?.verification_status ||
+      docsFromUnified?.aadhar?.status ||
+      docsFromUnified?.pan?.status ||
+      docsFromUnified?.license?.status ||
+      docsFromUnified?.rc?.status ||
+      null;
+    const userStatus = String(profileUser?.status || '').toLowerCase();
+    const userVerification = String(profileUser?.verification_status || '').toLowerCase();
+    const userRejected = userStatus === 'suspended' || userStatus === 'banned' || userVerification === 'rejected';
+    const effectiveApproved = !userRejected && (
+      !!profile.is_approved ||
+      !!profileUser?.is_approved ||
+      userVerification === 'verified'
+    );
 
     // Shape the response — profile screen expects these separate objects
     return reply.send({
       success: true,
       data: {
         profile: {
-          id:                row.id,
-          mobile_number:     row.mobile_number,
-          driver_id:         row.driver_id,
-          full_name:         row.full_name,
-          dob:               row.dob,
-          blood_group:       row.blood_group,
-          tshirt_size:       row.tshirt_size,
-          emergency_contact: row.emergency_contact,
-          preferred_zone:    row.preferred_zone,
-          avatar_url:        row.avatar_url,
-          referral_code:     row.referral_code,
-          is_approved:       row.is_approved,
-          is_online:         row.is_online,
-          is_registered:     row.is_registered,
-          status:            row.status,
-          is_pilot_this_week: row.is_pilot_this_week,
+          id:                profile.id,
+          mobile_number:     profile.mobile_number || profile.phone_number || null,
+          driver_id:         profile.driver_id,
+          full_name:         profile.full_name,
+          dob:               profile.date_of_birth,
+          blood_group:       profile.blood_group,
+          tshirt_size:       null,
+          emergency_contact: profile.emergency_contact,
+          preferred_zone:    profile.preferred_zone,
+          avatar_url:        profile.avatar_url,
+          referral_code:     profile.referral_code,
+          is_approved:       effectiveApproved,
+          is_online:         profile.is_online,
+          is_registered:     profile.is_registered,
+          status:            profile.is_online ? 'online' : 'offline',
+          is_pilot_this_week: profile.is_pilot_this_week || false,
         },
         stats: {
-          total_earnings:          parseFloat(row.total_earnings || 0),
-          total_orders_completed:  parseInt(row.total_orders_completed || 0, 10),
-          weekly_orders_completed: parseInt(row.weekly_orders_completed || 0, 10),
-          weekly_earnings:         parseFloat(row.weekly_earnings || 0),
-          weekly_login_minutes:    parseInt(row.weekly_login_minutes || 0, 10),
-          weekly_completion_score: parseFloat(row.weekly_completion_score || 0),
-          rating:                  parseFloat(row.rating || 5.0),
+          total_earnings:          parseFloat(stats?.total_earnings || 0),
+          total_orders_completed:  parseInt(stats?.total_orders_completed || 0, 10),
+          weekly_orders_completed: parseInt(stats?.weekly_orders_completed || 0, 10),
+          weekly_earnings:         parseFloat(stats?.weekly_earnings || 0),
+          weekly_login_minutes:    parseInt(stats?.weekly_login_minutes || 0, 10),
+          weekly_completion_score: parseFloat(stats?.weekly_completion_score || 0),
+          rating:                  parseFloat(stats?.rating || 5.0),
         },
-        vehicle: row.vehicle_type ? {
-          vehicle_type:        row.vehicle_type,
-          model_id:            row.model_id,
-          model_name:          row.model_name,
-          weight_capacity:     row.weight_capacity,
-          dimensions:          row.dimensions,
-          body_type:           row.body_type,
-          registration_number: row.registration_number,
-          is_verified:         row.vehicle_verified,
+        vehicle: vehicle ? {
+          vehicle_type:        vehicle.vehicle_type,
+          model_id:            vehicle.model_id,
+          model_name:          vehicle.model_name,
+          weight_capacity:     vehicle.weight_capacity,
+          dimensions:          vehicle.dimensions,
+          body_type:           vehicle.body_type,
+          registration_number: vehicle.registration_number || vehicle.vehicle_number,
+          is_verified:         vehicle.vehicle_verified || vehicle.is_active,
         } : null,
-        bank: row.account_holder_name ? {
-          account_holder_name: row.account_holder_name,
-          account_number:      row.account_number,
-          ifsc_code:           row.ifsc_code,
-          bank_branch:         row.bank_branch,
-          upi_id:              row.upi_id,
-          is_verified:         row.bank_verified,
+        bank: bank ? {
+          account_holder_name: bank.account_holder_name,
+          account_number:      bank.account_number,
+          ifsc_code:           bank.ifsc_code,
+          bank_branch:         bank.bank_branch,
+          upi_id:              bank.upi_id,
+          is_verified:         bank.bank_verified || bank.is_verified,
         } : null,
         documents: {
-          aadhar_front_url:              row.aadhar_url ? row.aadhar_url.split(',')[0] : null,
-          aadhar_back_url:               row.aadhar_url && row.aadhar_url.includes(',') ? row.aadhar_url.split(',')[1] : null,
-          aadhar_status:                 row.verification_status,
-          pan_front_url:                 row.pan_url ? row.pan_url.split(',')[0] : null,
-          pan_back_url:                  row.pan_url && row.pan_url.includes(',') ? row.pan_url.split(',')[1] : null,
-          pan_status:                    row.verification_status,
-          license_front_url:             row.license_url ? row.license_url.split(',')[0] : null,
-          license_back_url:              row.license_url && row.license_url.includes(',') ? row.license_url.split(',')[1] : null,
-          license_status:                row.verification_status,
-          rc_front_url:                  row.rc_url ? row.rc_url.split(',')[0] : null,
-          rc_back_url:                   row.rc_url && row.rc_url.includes(',') ? row.rc_url.split(',')[1] : null,
-          rc_status:                     row.verification_status,
-          verification_status:           row.verification_status,
+          aadhar_front_url:              aadharFront || docsFromUnified?.aadhar?.front_url || null,
+          aadhar_back_url:               aadharBack || docsFromUnified?.aadhar?.back_url || null,
+          aadhar_status:                 docs?.verification_status || docsFromUnified?.aadhar?.status || null,
+          pan_front_url:                 panFront || docsFromUnified?.pan?.front_url || null,
+          pan_back_url:                  panBack || docsFromUnified?.pan?.back_url || null,
+          pan_status:                    docs?.verification_status || docsFromUnified?.pan?.status || null,
+          license_front_url:             licenseFront || docsFromUnified?.license?.front_url || null,
+          license_back_url:              licenseBack || docsFromUnified?.license?.back_url || null,
+          license_status:                docs?.verification_status || docsFromUnified?.license?.status || null,
+          rc_front_url:                  rcFront || docsFromUnified?.rc?.front_url || null,
+          rc_back_url:                   rcBack || docsFromUnified?.rc?.back_url || null,
+          rc_status:                     docs?.verification_status || docsFromUnified?.rc?.status || null,
+          verification_status:           verificationStatus,
           verification_rejection_reason: null,
-          kyc_complete:                  row.verification_status === 'verified',
+          kyc_complete:                  verificationStatus === 'verified',
         },
         wallet: {
-          balance:          parseFloat(row.balance || 0),
-          outstanding_dues: parseFloat(row.outstanding_dues || 0),
-          today_earnings:   parseFloat(row.wallet_today_earnings || 0),
+          balance:          parseFloat(wallet?.balance || 0),
+          outstanding_dues: parseFloat(wallet?.outstanding_dues || 0),
+          today_earnings:   parseFloat(wallet?.today_earnings || 0),
         },
       },
     });
   } catch (error) {
     request.log.error(error);
-    return reply.code(500).send({ success: false, message: 'Failed to fetch profile' });
+    if (isSchemaDriftError(error)) {
+      return reply.send({
+        success: true,
+        data: {
+          profile: null,
+          stats: {
+            total_earnings: 0,
+            total_orders_completed: 0,
+            weekly_orders_completed: 0,
+            weekly_earnings: 0,
+            weekly_login_minutes: 0,
+            weekly_completion_score: 0,
+            rating: 5,
+          },
+          vehicle: null,
+          bank: null,
+          documents: {
+            aadhar_front_url: null,
+            aadhar_back_url: null,
+            aadhar_status: null,
+            pan_front_url: null,
+            pan_back_url: null,
+            pan_status: null,
+            license_front_url: null,
+            license_back_url: null,
+            license_status: null,
+            rc_front_url: null,
+            rc_back_url: null,
+            rc_status: null,
+            verification_status: null,
+            verification_rejection_reason: null,
+            kyc_complete: false,
+          },
+          wallet: {
+            balance: 0,
+            outstanding_dues: 0,
+            today_earnings: 0,
+          },
+        },
+      });
+    }
+    // Fail-soft to keep app usable even if one optional data branch breaks.
+    return reply.send({
+      success: true,
+      data: {
+        profile: {
+          id: request.driver?.id || null,
+          mobile_number: request.driver?.mobile_number || request.driver?.phone_number || null,
+          driver_id: request.driver?.driver_id || null,
+          full_name: request.driver?.full_name || null,
+          dob: request.driver?.date_of_birth || null,
+          blood_group: request.driver?.blood_group || null,
+          tshirt_size: null,
+          emergency_contact: request.driver?.emergency_contact || null,
+          preferred_zone: request.driver?.preferred_zone || null,
+          avatar_url: request.driver?.avatar_url || null,
+          referral_code: request.driver?.referral_code || null,
+          is_approved: request.driver?.is_approved || false,
+          is_online: request.driver?.is_online || false,
+          is_registered: request.driver?.is_registered || false,
+          status: request.driver?.is_online ? 'online' : 'offline',
+          is_pilot_this_week: request.driver?.is_pilot_this_week || false,
+        },
+        stats: {
+          total_earnings: 0,
+          total_orders_completed: 0,
+          weekly_orders_completed: 0,
+          weekly_earnings: 0,
+          weekly_login_minutes: 0,
+          weekly_completion_score: 0,
+          rating: 5,
+        },
+        vehicle: null,
+        bank: null,
+        documents: {
+          aadhar_front_url: null,
+          aadhar_back_url: null,
+          aadhar_status: null,
+          pan_front_url: null,
+          pan_back_url: null,
+          pan_status: null,
+          license_front_url: null,
+          license_back_url: null,
+          license_status: null,
+          rc_front_url: null,
+          rc_back_url: null,
+          rc_status: null,
+          verification_status: null,
+          verification_rejection_reason: null,
+          kyc_complete: false,
+        },
+        wallet: {
+          balance: 0,
+          outstanding_dues: 0,
+          today_earnings: 0,
+        },
+      },
+    });
   }
 }
 
@@ -124,9 +311,8 @@ async function updateProfile(request, reply) {
 
   const updates = {};
   if (fullName)         updates.full_name         = fullName;
-  if (dob)              updates.dob               = dob;
+  if (dob)              updates.date_of_birth     = dob;
   if (bloodGroup)       updates.blood_group       = bloodGroup;
-  if (tshirtSize)       updates.tshirt_size       = tshirtSize;
   if (preferredZone)    updates.preferred_zone    = preferredZone;
   if (emergencyContact) updates.emergency_contact = emergencyContact;
 
@@ -151,6 +337,7 @@ async function updateProfile(request, reply) {
 // ──────────────────────────────────────────────────────────────
 async function completeRegistration(request, reply) {
   const driverId = request.driver.id;
+  const driverUserId = request.driver.user_id || null;
   const {
     fullName, dob, emergencyContact, bloodGroup, tshirtSize, preferredZone,
     vehicleType, specificModelId, vehicleModelName, vehicleWeight,
@@ -185,15 +372,20 @@ async function completeRegistration(request, reply) {
       'driver_profiles',
       {
         full_name:         fullName,
-        dob:               finalDob,
+        date_of_birth:     finalDob,
         emergency_contact: emergencyContact || null,
         blood_group:       bloodGroup || null,
-        tshirt_size:       tshirtSize || null,
         preferred_zone:    preferredZone || null,
         is_registered:     true,
       },
       { id: driverId }
     );
+
+    await db.update(
+      'users',
+      { profile_complete: true },
+      { id: request.driver.user_id }
+    ).catch(() => {});
 
     // 2. Upsert vehicle
     const vehicleData = {
@@ -208,11 +400,30 @@ async function completeRegistration(request, reply) {
       is_active:           true,
     };
 
-    const existingVehicle = await db.selectOne('driver_vehicles', { driver_id: driverId });
-    if (existingVehicle) {
-      await db.update('driver_vehicles', vehicleData, { driver_id: driverId });
-    } else {
-      await db.insert('driver_vehicles', vehicleData);
+    if (await tableExists('driver_vehicles')) {
+      const existingVehicle = await db.selectOne('driver_vehicles', { driver_id: driverId });
+      if (existingVehicle) {
+        await db.update('driver_vehicles', vehicleData, { driver_id: driverId });
+      } else {
+        await db.insert('driver_vehicles', vehicleData);
+      }
+    }
+
+    // Unified schema write
+    if (await tableExists('vehicles')) {
+      const unifiedVehicleData = {
+        driver_id:           driverId,
+        vehicle_type:        vehicleType,
+        vehicle_number:      vehicleNumber.toUpperCase(),
+        registration_number: vehicleNumber.toUpperCase(),
+        status:              'active',
+      };
+      const existingUnifiedVehicle = await safeOptionalSelectOne('vehicles', { driver_id: driverId });
+      if (existingUnifiedVehicle) {
+        await db.update('vehicles', unifiedVehicleData, { driver_id: driverId });
+      } else {
+        await db.insert('vehicles', unifiedVehicleData);
+      }
     }
 
     // 3. Upsert bank
@@ -224,15 +435,42 @@ async function completeRegistration(request, reply) {
       is_verified:         false,
     };
 
-    const existingBank = await db.selectOne('driver_bank_accounts', { driver_id: driverId });
-    if (existingBank) {
-      await db.update('driver_bank_accounts', bankData, { driver_id: driverId });
-    } else {
-      await db.insert('driver_bank_accounts', bankData);
+    if (await tableExists('driver_bank_accounts')) {
+      const existingBank = await db.selectOne('driver_bank_accounts', { driver_id: driverId });
+      if (existingBank) {
+        await db.update('driver_bank_accounts', bankData, { driver_id: driverId });
+      } else {
+        await db.insert('driver_bank_accounts', bankData);
+      }
+    }
+
+    // Unified schema write
+    if (driverUserId && (await tableExists('bank_accounts'))) {
+      const unifiedBankData = {
+        user_id:              driverUserId,
+        account_holder_name:  accountHolder,
+        account_number:       bankAccount,
+        ifsc_code:            ifscCode.toUpperCase(),
+        bank_branch:          bankBranch || null,
+        upi_id:               null,
+        is_verified:          false,
+      };
+      const existingUnifiedBank = await safeOptionalSelectOne('bank_accounts', { user_id: driverUserId });
+      if (existingUnifiedBank) {
+        await db.update('bank_accounts', {
+          account_holder_name: unifiedBankData.account_holder_name,
+          account_number: unifiedBankData.account_number,
+          ifsc_code: unifiedBankData.ifsc_code,
+          bank_branch: unifiedBankData.bank_branch,
+          upi_id: unifiedBankData.upi_id,
+        }, { user_id: driverUserId });
+      } else {
+        await db.insert('bank_accounts', unifiedBankData);
+      }
     }
 
     // 4. Handle referral
-    if (referralCode) {
+    if (referralCode && (await tableExists('driver_referrals'))) {
       const referrer = await db.selectOne('driver_profiles', { referral_code: referralCode.toUpperCase() });
       if (referrer && referrer.id !== driverId) {
         const existing = await db.selectOne('driver_referrals', {
@@ -250,11 +488,13 @@ async function completeRegistration(request, reply) {
     }
 
     // 5. Sync name+avatar into driver_stats for leaderboard
-    await db.update(
-      'driver_stats',
-      { driver_name: fullName },
-      { driver_id: driverId }
-    ).catch(() => {});
+    if (await tableExists('driver_stats')) {
+      await db.update(
+        'driver_stats',
+        { driver_name: fullName },
+        { driver_id: driverId }
+      ).catch(() => {});
+    }
 
     const updatedDriver = await db.selectOne('driver_profiles', { id: driverId });
 
@@ -281,7 +521,6 @@ async function updateOnlineStatus(request, reply) {
       'driver_profiles',
       {
         is_online: isOnline,
-        status:    isOnline ? 'online' : 'offline',
       },
       { id: driverId }
     );
@@ -342,8 +581,10 @@ async function uploadAvatar(request, reply) {
     });
 
     await db.update('driver_profiles', { avatar_url: result.publicUrl }, { id: driverId });
-    // Keep leaderboard denormalized copy in sync
-    await db.update('driver_stats', { avatar_url: result.publicUrl }, { driver_id: driverId }).catch(() => {});
+    // Keep leaderboard denormalized copy in sync when legacy stats table exists
+    if (await tableExists('driver_stats')) {
+      await db.update('driver_stats', { avatar_url: result.publicUrl }, { driver_id: driverId }).catch(() => {});
+    }
 
     return reply.send({ success: true, avatarUrl: result.publicUrl });
   } catch (err) {
@@ -388,11 +629,39 @@ async function uploadDocument(request, reply) {
 
     const finalPath = uploadedPaths.join(',');
 
-    const existingDoc = await db.selectOne('driver_documentss', { driver_id: driverId });
-    if (existingDoc) {
-      await db.update('driver_documentss', { [fieldMap[docType]]: finalPath, verification_status: 'pending' }, { driver_id: driverId });
+    const hasLegacyDocs = await tableExists('driver_documentss');
+    const hasUnifiedDocs = await tableExists('user_documents');
+
+    if (hasLegacyDocs) {
+      const existingDoc = await db.selectOne('driver_documentss', { driver_id: driverId });
+      if (existingDoc) {
+        await db.update('driver_documentss', { [fieldMap[docType]]: finalPath, verification_status: 'pending' }, { driver_id: driverId });
+      } else {
+        await db.insert('driver_documentss', { driver_id: driverId, [fieldMap[docType]]: finalPath, verification_status: 'pending' });
+      }
+    } else if (hasUnifiedDocs) {
+      const userId = request.driver.user_id;
+      const existing = await db.selectOne('user_documents', { user_id: userId, document_type: docType });
+      const docPayload = {
+        user_id: userId,
+        document_type: docType,
+        document_url: uploadedUrls.join(','),
+        front_url: uploadedUrls[0] || null,
+        back_url: uploadedUrls[1] || null,
+        status: 'pending',
+      };
+      if (existing) {
+        await db.update('user_documents', {
+          document_url: docPayload.document_url,
+          front_url: docPayload.front_url,
+          back_url: docPayload.back_url,
+          status: docPayload.status,
+        }, { id: existing.id });
+      } else {
+        await db.insert('user_documents', docPayload);
+      }
     } else {
-      await db.insert('driver_documentss', { driver_id: driverId, [fieldMap[docType]]: finalPath });
+      return reply.code(500).send({ success: false, message: 'No document table found. Please apply unified_schema.sql migration.' });
     }
 
     return reply.send({ success: true, path: finalPath, urls: uploadedUrls });
@@ -496,6 +765,7 @@ async function updateDocument(request, reply) {
 // ──────────────────────────────────────────────────────────────
 async function updateBankAccount(request, reply) {
   const driverId = request.driver.id;
+  const driverUserId = request.driver.user_id || null;
   const { accountHolder, accountNumber, ifscCode, bankBranch, upiId } = request.body;
 
   const updates = {};
@@ -510,12 +780,41 @@ async function updateBankAccount(request, reply) {
   }
 
   try {
-    const existing = await db.selectOne('driver_bank_accounts', { driver_id: driverId });
-    if (existing) {
-      await db.update('driver_bank_accounts', updates, { driver_id: driverId });
-    } else {
-      await db.insert('driver_bank_accounts', { driver_id: driverId, ...updates });
+    if (await tableExists('driver_bank_accounts')) {
+      const existing = await db.selectOne('driver_bank_accounts', { driver_id: driverId });
+      if (existing) {
+        await db.update('driver_bank_accounts', updates, { driver_id: driverId });
+      } else {
+        await db.insert('driver_bank_accounts', { driver_id: driverId, ...updates });
+      }
     }
+
+    if (driverUserId && (await tableExists('bank_accounts'))) {
+      const unifiedUpdates = {};
+      if (accountHolder) unifiedUpdates.account_holder_name = accountHolder;
+      if (accountNumber) unifiedUpdates.account_number = accountNumber;
+      if (ifscCode) unifiedUpdates.ifsc_code = ifscCode.toUpperCase();
+      if (bankBranch) unifiedUpdates.bank_branch = bankBranch;
+      if (upiId !== undefined) unifiedUpdates.upi_id = upiId;
+
+      if (Object.keys(unifiedUpdates).length) {
+        const existingUnified = await safeOptionalSelectOne('bank_accounts', { user_id: driverUserId });
+        if (existingUnified) {
+          await db.update('bank_accounts', unifiedUpdates, { user_id: driverUserId });
+        } else {
+          await db.insert('bank_accounts', {
+            user_id: driverUserId,
+            account_holder_name: unifiedUpdates.account_holder_name || accountHolder || 'Driver',
+            account_number: unifiedUpdates.account_number || accountNumber || '',
+            ifsc_code: unifiedUpdates.ifsc_code || (ifscCode ? ifscCode.toUpperCase() : ''),
+            bank_branch: unifiedUpdates.bank_branch || bankBranch || null,
+            upi_id: unifiedUpdates.upi_id || upiId || null,
+            is_verified: false,
+          });
+        }
+      }
+    }
+
     return reply.send({ success: true, message: 'Bank details updated' });
   } catch (error) {
     request.log.error(error);
@@ -535,7 +834,28 @@ async function updateVehicle(request, reply) {
   }
 
   try {
-    await db.update('driver_vehicles', { registration_number: vehicleNumber.toUpperCase() }, { driver_id: driverId });
+    if (await tableExists('driver_vehicles')) {
+      await db.update('driver_vehicles', { registration_number: vehicleNumber.toUpperCase() }, { driver_id: driverId });
+    }
+
+    if (await tableExists('vehicles')) {
+      const existingUnifiedVehicle = await safeOptionalSelectOne('vehicles', { driver_id: driverId });
+      if (existingUnifiedVehicle) {
+        await db.update('vehicles', {
+          vehicle_number: vehicleNumber.toUpperCase(),
+          registration_number: vehicleNumber.toUpperCase(),
+        }, { driver_id: driverId });
+      } else {
+        await db.insert('vehicles', {
+          driver_id: driverId,
+          vehicle_type: '4wheeler',
+          vehicle_number: vehicleNumber.toUpperCase(),
+          registration_number: vehicleNumber.toUpperCase(),
+          status: 'active',
+        });
+      }
+    }
+
     return reply.send({ success: true, message: 'Vehicle updated' });
   } catch (error) {
     request.log.error(error);
@@ -550,6 +870,10 @@ async function getNotifications(request, reply) {
   const driverId = request.driver.id;
 
   try {
+    if (!(await tableExists('driver_notifications'))) {
+      return reply.send({ success: true, data: [], unreadCount: 0 });
+    }
+
     const data = await db.selectMany(
       'driver_notifications',
       { driver_id: driverId },
@@ -571,6 +895,10 @@ async function markNotificationsRead(request, reply) {
   const driverId = request.driver.id;
 
   try {
+    if (!(await tableExists('driver_notifications'))) {
+      return reply.send({ success: true });
+    }
+
     await db.query(
       'UPDATE driver_notifications SET is_read = true WHERE driver_id = $1 AND is_read = false',
       [driverId]

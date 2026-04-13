@@ -124,16 +124,6 @@ export default function AdminLogin() {
                         </Button>
                     </form>
 
-                    {/* Demo Credentials Info */}
-                    <div className="rounded-xl border border-cyan-100 bg-cyan-50 p-4">
-                        <p className="mb-1 text-xs font-semibold text-cyan-800">Demo Credentials:</p>
-                        <p className="text-xs text-cyan-600">
-                            Email: <span className="font-mono font-bold">admin@example.com</span>
-                        </p>
-                        <p className="text-xs text-cyan-600">
-                            Password: <span className="font-mono font-bold">password123</span>
-                        </p>
-                    </div>
                 </CardContent>
             </Card>
 

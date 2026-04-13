@@ -23,7 +23,14 @@ const GST_RATES = {
 async function getProducts(request, reply) {
   try {
     const result = await db.query(
-      `SELECT * FROM products WHERE vendor_id = $1 ORDER BY created_at DESC`,
+      `SELECT
+         p.*,
+         COALESCE(p.name, p.product_name) AS name,
+         COALESCE(p.product_name, p.name) AS product_name,
+         COALESCE(p.stock_quantity, p.stock, 0) AS stock_quantity
+       FROM products p
+       WHERE p.vendor_id = $1
+       ORDER BY p.created_at DESC`,
       [request.vendor.id]
     );
     return reply.send({ success: true, products: result.rows });
@@ -47,18 +54,32 @@ async function createProduct(request, reply) {
   }
 
   try {
+    // products.vendor_id references vendor_profiles.id in unified schema.
+    // Current auth still uses vendors.id, so ensure profile linkage exists.
+    await db.query(
+      `INSERT INTO vendor_profiles (id, user_id, business_name, owner_name, created_at, updated_at)
+       VALUES ($1, NULL, $2, $3, NOW(), NOW())
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        request.vendor.id,
+        request.vendor.shop_name || request.vendor.business_name || 'Vendor Shop',
+        request.vendor.owner_name || 'Vendor Owner',
+      ]
+    ).catch(() => {});
+
     const total_price = parseFloat(selling_price) + (parseFloat(selling_price) * parseFloat(gst_percent || 18) / 100);
+    const stockQty = parseInt(stock_quantity || 0, 10);
     const result = await db.query(
       `INSERT INTO products
-         (vendor_id, name, description, detailed_description, category, brand, warranty,
-          selling_price, mrp, total_price, stock_quantity, unit,
+         (vendor_id, name, product_name, description, detailed_description, category, brand, warranty,
+          selling_price, mrp, total_price, stock, stock_quantity, unit,
           weight_kg, images, gst_percent, is_active, status, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,'pending',NOW())
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,true,'pending',NOW())
        RETURNING *`,
       [
-        request.vendor.id, name, description || null, detailed_description || null, category, brand || null, warranty || null,
+        request.vendor.id, name, name, description || null, detailed_description || null, category, brand || null, warranty || null,
         parseFloat(selling_price), mrp ? parseFloat(mrp) : parseFloat(selling_price),
-        total_price, parseInt(stock_quantity || 0), unit || 'pcs',
+        total_price, stockQty, stockQty, unit || 'pcs',
         weight_kg ? parseFloat(weight_kg) : null,
         images ? JSON.stringify(images) : null,
         gst_percent !== undefined ? parseFloat(gst_percent) : 18,
@@ -79,12 +100,19 @@ async function updateProduct(request, reply) {
   const updates = {};
   const body = request.body;
 
-  if (body.name             !== undefined) updates.name              = body.name;
+  if (body.name             !== undefined) {
+    updates.name = body.name;
+    updates.product_name = body.name;
+  }
   if (body.description      !== undefined) updates.description       = body.description;
   if (body.category         !== undefined) updates.category          = body.category;
   if (body.selling_price    !== undefined) updates.selling_price     = parseFloat(body.selling_price);
   if (body.mrp              !== undefined) updates.mrp               = parseFloat(body.mrp);
-  if (body.stock_quantity   !== undefined) updates.stock_quantity    = parseInt(body.stock_quantity);
+  if (body.stock_quantity   !== undefined) {
+    const qty = parseInt(body.stock_quantity, 10);
+    updates.stock_quantity = qty;
+    updates.stock = qty;
+  }
   if (body.unit             !== undefined) updates.unit              = body.unit;
   if (body.weight_kg        !== undefined) updates.weight_kg         = parseFloat(body.weight_kg);
   if (body.images           !== undefined) updates.images            = JSON.stringify(body.images);
